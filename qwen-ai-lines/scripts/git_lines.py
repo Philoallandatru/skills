@@ -46,6 +46,11 @@ def branch(repo):
     return value(repo, "symbolic-ref", "-q", "HEAD", optional=True) or "detached"
 
 
+def line_hash(row):
+    line = row.rstrip(b" \t\r")
+    return hashlib.sha256(line).hexdigest() if line else ""
+
+
 def fingerprints(content):
     if isinstance(content, str):
         content = content.encode("utf-8", "surrogateescape")
@@ -54,8 +59,7 @@ def fingerprints(content):
     lines = content.removeprefix(b"\xef\xbb\xbf").split(b"\n")
     if lines[-1] == b"":
         lines.pop()
-    return [hashlib.sha256(line).hexdigest() if line else ""
-            for line in (row.rstrip(b" \t\r") for row in lines)]
+    return [line_hash(row) for row in lines]
 
 
 @dataclass
@@ -76,7 +80,7 @@ def additions(repo, base, tree):
     for header in fields:
         if not header:
             break
-        _, mode, old, new, status = header[1:].decode("ascii").split()
+        old_mode, mode, old, new, status = header[1:].decode("ascii").split()
         path = os.fsdecode(next(fields))
         if status.startswith(("R", "C")):
             path = os.fsdecode(next(fields))
@@ -85,7 +89,7 @@ def additions(repo, base, tree):
         tokens = fingerprints(git(repo, "cat-file", "blob", new))
         if not tokens:
             continue
-        if old.strip("0"):
+        if old_mode in ("100644", "100755"):
             patch = git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
                         "--ignore-space-at-eol", "--unified=0", "--no-indent-heuristic",
                         "--diff-algorithm=myers", old, new)

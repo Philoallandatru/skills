@@ -41,15 +41,19 @@ def install(repo):
     if alias and alias != command:
         raise ValueError("git ai-lines 已指向其他命令，请先核对 git config --get alias.ai-lines。")
     settings = repo / ".qwen" / "settings.json"
-    config = json.loads(settings.read_text(encoding="utf-8-sig")) if settings.exists() else {}
-    event = config.setdefault("hooks", {}).setdefault("PostToolUse", [])
     hook = {"matcher": "^(edit|replace|write_file)$",
             "hooks": [{"type": "command", "command": "git ai-lines capture"}]}
-    if not isinstance(event, list):
-        raise ValueError("现有 hooks.PostToolUse 需要为数组。")
-    if hook not in event:
-        event.append(hook)
-        atomic_write(settings, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    try:
+        config = json.loads(settings.read_text(encoding="utf-8-sig")) if settings.exists() else {}
+        event = config.setdefault("hooks", {}).setdefault("PostToolUse", [])
+        if not isinstance(event, list):
+            raise ValueError("hooks.PostToolUse 需要为数组")
+        if hook not in event:
+            event.append(hook)
+            atomic_write(settings, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    except (ValueError, AttributeError):
+        print(f"请在现有 {settings} 的 hooks.PostToolUse 数组内加入以下配置。")
+        print(json.dumps(hook, indent=2))
     git(repo, "config", "--local", "alias.ai-lines", command)
     custom = value(repo, "config", "--get", "core.hooksPath", optional=True)
     hooks = Path(value(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
@@ -66,7 +70,7 @@ def install(repo):
                 output.write(script)
             path.chmod(0o755)
             print(f"已安装 {name}")
-    print(f"已配置 {settings}。重新启动 Qwen，在 /hooks 确认 PostToolUse 已启用。")
+    print("重新启动 Qwen，在 /hooks 确认 PostToolUse 已启用。")
 
 
 START = "<!-- qwen-ai-lines:start -->"

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from git_lines import blob_at, branch, fingerprints, git, tip, value
+from git_lines import blob_at, branch, fingerprints, git, line_hash, tip, value
 from source_scope import is_source
 
 
@@ -47,6 +48,58 @@ def project(before, after, marked):
                     and owned_counts[token] == old_counts[token]):
                 mapped.add(b + offset + 1)
     return mapped
+
+
+def reported_additions(patch, before, after):
+    """Read Qwen's exact edit positions, including added copies of existing text."""
+    pattern = r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+    old = new = old_end = new_end = 0
+    added = set()
+    seen_hunk = False
+    for row in patch.split("\n"):
+        header = re.match(pattern, row)
+        if header:
+            if (old, new) != (old_end, new_end):
+                return None
+            old_count, new_count = int(header[2] or 1), int(header[4] or 1)
+            a, b = int(header[1]) - bool(old_count), int(header[3]) - bool(new_count)
+            if a < old or b < new or before[old:a] != after[new:b]:
+                return None
+            old, new = a, b
+            old_end, new_end = a + old_count, b + new_count
+            seen_hunk = True
+        elif old < old_end or new < new_end:
+            if row.startswith("\\ No newline"):
+                continue
+            sign = row[:1]
+            if sign not in (" ", "+", "-"):
+                return None
+            token = line_hash(row[1:].encode("utf-8", "surrogateescape"))
+            if sign != "+":
+                if old >= min(old_end, len(before)) or before[old] != token:
+                    return None
+                old += 1
+            if sign != "-":
+                if new >= min(new_end, len(after)) or after[new] != token:
+                    return None
+                new += 1
+                if sign == "+" and token:
+                    added.add(new)
+    if seen_hunk and (old, new) == (old_end, new_end) and before[old:] == after[new:]:
+        return added
+    return None
+
+
+def written_lines(display, before, after):
+    reported = reported_additions(display.get("fileDiff") or "", before, after)
+    if reported is not None:
+        return reported
+    seen_before = set(before)
+    added = set()
+    for tag, _, _, start, stop in SequenceMatcher(None, before, after).get_opcodes():
+        if tag in ("replace", "insert"):
+            added.update(i + 1 for i in range(start, stop) if after[i] and after[i] not in seen_before)
+    return added
 
 
 def marks_for(db, key, tokens):
@@ -115,11 +168,7 @@ def capture(event):
             return
         owned = project(before, after, marks_for(db, key, before))
         if not mixed:
-            seen_before = set(before)
-            for tag, _, _, start, stop in SequenceMatcher(None, before, after).get_opcodes():
-                if tag in ("replace", "insert"):
-                    # If identical text already existed, its origin can be ambiguous.
-                    owned.update(i + 1 for i in range(start, stop) if after[i] and after[i] not in seen_before)
+            owned.update(written_lines(display, before, after))
         save(db, key, ident, after, owned)
 
 

@@ -9,7 +9,7 @@ description: 在使用 Qwen Code 的 Git 仓库启用逐行归因，将已确认
 
 在目标仓库运行 `python -X utf8 -B "<技能目录>/scripts/ai_lines.py" install`。需要 Python 3.10+、Git 和支持 `PostToolUse` 的 Qwen Code。本机技能目录应保持在固定位置。团队成员可以将技能目录复制到自己的 `~/.qwen/skills/` 后，分别在工作副本运行安装命令。
 
-安装器在仓库的 `.qwen/settings.json` 合并一个写入事件，并配置本地 Git 别名 `ai-lines`、`commit-msg` 和 `post-commit` 钩子。若仓库使用 Husky、pre-commit 或自定义钩子目录，按照安装输出将对应命令接入已有钩子。重启 Qwen，在 `/hooks` 确认 `git ai-lines capture` 已启用。项目钩子如需批准，按当前 Qwen 版本的提示处理。[Qwen Code 钩子](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/) · [Git 钩子](https://git-scm.com/docs/githooks)
+安装器在仓库的 `.qwen/settings.json` 合并一个写入事件，并配置本地 Git 别名 `ai-lines`、`commit-msg` 和 `post-commit` 钩子。若现有设置含 JSON 注释，或仓库使用 Husky、pre-commit 等钩子管理器，安装输出会给出需要接入的片段。重启 Qwen，在 `/hooks` 确认 `git ai-lines capture` 已启用。项目钩子如需批准，按当前 Qwen 版本的提示处理。[Qwen Code 钩子](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/) · [Git 钩子](https://git-scm.com/docs/githooks)
 
 ## 提交
 

@@ -43,6 +43,11 @@ SOURCE_SUFFIXES = frozenset({
     # HTML and CSS.
     ".html", ".htm", ".xhtml",
     ".css", ".scss", ".sass", ".less", ".styl", ".stylus",
+    # Frontend components and templates.
+    ".vue", ".svelte",
+    # Interface definitions and hardware description languages.
+    ".proto",
+    ".v", ".sv", ".svh", ".vhd", ".vhdl",
     # Data and configuration.
     ".json", ".jsonc", ".yaml", ".yml", ".toml", ".xml", ".xsl", ".xslt",
 })
@@ -61,6 +66,7 @@ EXCLUDED_DIRS = frozenset({
 # Lockfiles that would otherwise match a source extension.
 EXCLUDED_FILENAMES = frozenset({
     "package-lock.json", "npm-shrinkwrap.json", "go.sum",
+    "pnpm-lock.yaml", "pnpm-lock.yml",
 })
 
 # Lockfile, generated, and minified/bundled suffixes.
