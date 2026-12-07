@@ -1,4 +1,4 @@
-"""Keep successful Qwen writes in a ledger local to one Git worktree."""
+"""Keep successful agent writes in a ledger local to one Git worktree."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from pathlib import Path
 
 from git_lines import blob_at, branch, fingerprints, git, line_hash, tip, value
 from source_scope import is_source
+
+AGENTS = {"qwen": "Qwen Code", "opencode": "OpenCode"}
 
 
 def compact(obj):
@@ -48,6 +50,17 @@ def project(before, after, marked):
                     and owned_counts[token] == old_counts[token]):
                 mapped.add(b + offset + 1)
     return mapped
+
+
+def decode_marks(data):
+    marks = json.loads(data)
+    if isinstance(marks, list):
+        return {"qwen": set(marks)} if marks else {}
+    return {agent: set(numbers) for agent, numbers in marks.items()}
+
+
+def project_marks(before, after, marks):
+    return {agent: project(before, after, numbers) for agent, numbers in marks.items()}
 
 
 def reported_additions(patch, before, after):
@@ -109,21 +122,22 @@ def marks_for(db, key, tokens):
     encoded = compact(tokens)
     for saved, marked in rows:
         if saved == encoded:
-            return set(json.loads(marked))
+            return decode_marks(marked)
         if latest is None:
             latest = saved, marked
     if latest is None:
-        return set()
-    return project(json.loads(latest[0]), tokens, set(json.loads(latest[1])))
+        return {}
+    return project_marks(json.loads(latest[0]), tokens, decode_marks(latest[1]))
 
 
 def save(db, key, event, tokens, marks):
     db.execute("""INSERT OR IGNORE INTO writes
                   (branch,tip,path,event,tokens,marks) VALUES (?,?,?,?,?,?)""",
-               (*key, event, compact(tokens), compact(sorted(marks))))
+               (*key, event, compact(tokens),
+                compact({agent: sorted(numbers) for agent, numbers in marks.items() if numbers})))
 
 
-def capture(event):
+def capture_qwen(event):
     if event.get("hook_event_name") != "PostToolUse" or event.get("tool_name") not in {
         "edit", "replace", "write_file",
     }:
@@ -138,14 +152,27 @@ def capture(event):
     if "originalContent" not in display or not isinstance(display.get("newContent"), str):
         return
     session, call = event.get("session_id"), event.get("tool_use_id") or event.get("tool_call_id")
-    if not session or not call or not args.get("file_path") or not event.get("cwd"):
+    stat = display.get("diffStat") or {}
+    mixed = args.get("modified_by_user") or stat.get("user_added_lines") or stat.get("user_removed_lines")
+    record("qwen", session, call, event.get("cwd"), args.get("file_path"), display, mixed)
+
+
+def capture_opencode(event):
+    display = {k: event.get(k) for k in ("originalContent", "newContent", "fileDiff")}
+    if isinstance(display["newContent"], str):
+        record("opencode", event.get("sessionID"), event.get("callID"),
+               event.get("cwd"), event.get("filePath"), display, False)
+
+
+def record(agent, session, call, working_directory, file_path, display, mixed):
+    if not session or not call or not file_path or not working_directory:
         return
-    cwd = Path(event["cwd"])
+    cwd = Path(working_directory)
     root = value(cwd, "rev-parse", "--show-toplevel", optional=True)
     if not root:
         return
     repo = Path(root).resolve()
-    path = (cwd / args["file_path"]).resolve()
+    path = (cwd / file_path).resolve()
     if not path.is_relative_to(repo) or not path.is_file():
         return
     relative = path.relative_to(repo).as_posix()
@@ -157,18 +184,22 @@ def capture(event):
         return
 
     key = branch(repo), tip(repo), relative
-    stat = display.get("diffStat") or {}
-    mixed = args.get("modified_by_user") or stat.get("user_added_lines") or stat.get("user_removed_lines")
     with ledger(repo) as db:
         if not path.is_file() or fingerprints(path.read_bytes()) != after:
             return
-        ident = compact([session, call])
+        ident = compact([agent, session, call])
+        old_ident = compact([session, call])  # Rows created by the original Qwen-only hook.
         if db.execute("SELECT 1 FROM writes WHERE branch=? AND tip=? AND path=? AND event=?",
-                      (*key, ident)).fetchone():
+                      (*key, ident)).fetchone() or (agent == "qwen" and db.execute(
+                          "SELECT 1 FROM writes WHERE branch=? AND tip=? AND path=? AND event=?",
+                          (*key, old_ident)).fetchone()):
             return
-        owned = project(before, after, marks_for(db, key, before))
+        owned = project_marks(before, after, marks_for(db, key, before))
         if not mixed:
-            owned.update(written_lines(display, before, after))
+            written = written_lines(display, before, after)
+            for numbers in owned.values():
+                numbers.difference_update(written)
+            owned.setdefault(agent, set()).update(written)
         save(db, key, ident, after, owned)
 
 
@@ -195,7 +226,8 @@ def advance(repo):
             landed = fingerprints(git(repo, "cat-file", "blob", blob)) if blob else []
             # Even an ambiguous duplicate in the commit must not be credited again.
             present = set(landed or ())
-            pending = {n for n in pending if current[n - 1] not in present}
-            if pending:
+            pending = {agent: {n for n in numbers if current[n - 1] not in present}
+                       for agent, numbers in pending.items()}
+            if any(pending.values()):
                 save(db, (ref, head, path), "carry/" + old, current, pending)
         db.execute("DELETE FROM writes WHERE branch=? AND tip=?", (ref, old))

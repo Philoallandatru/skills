@@ -173,6 +173,94 @@ class Integration(unittest.TestCase):
         self.assertFalse((custom / "post-commit").exists())
         self.assertEqual(json.loads(settings.read_bytes()), config)
 
+    def test_backfill_two_sessions_then_recount_squash(self):
+        def patch(lines):
+            return "\n".join(difflib.unified_diff([], lines, lineterm=""))
+
+        qwen_lines = ["def qwen_price(n):", "    cost = n * 3", "    return cost"]
+        open_lines = ["def open_price(n):", "    return n * 7"]
+        qwen_path = self.repo / "qwen.py"
+        open_path = self.repo / "open.py"
+        qwen_path.write_text("\n".join(qwen_lines) + "\n", encoding="utf-8")
+        open_path.write_text("\n".join(open_lines) + "\n", encoding="utf-8")
+        self.git("add", "qwen.py", "open.py")
+        self.commit("--no-verify", "-m", "First version had no receipt")
+        original_head = self.git("rev-parse", "HEAD").strip()
+        committed_at = int(self.git("show", "-s", "--format=%ct").strip())
+        prefix = {"sessionId": "sample", "cwd": str(self.repo), "timestamp": committed_at}
+        request = {"type": "assistant", "message": {"parts": [{"functionCall": {
+            "id": "tool_qwen", "name": "write_file", "args": {"file_path": str(qwen_path)},
+        }}]}, **prefix}
+        result = {"type": "tool_result", "toolCallResult": {
+            "callId": "tool_qwen", "status": "success", "resultDisplay": {"fileDiff": patch(qwen_lines)},
+        }, **prefix}
+        qwen = Path(self.temp.name) / "qwen.jsonl"
+        qwen.write_text("\n".join(map(json.dumps, (request, result))), encoding="utf-8")
+        open_export = Path(self.temp.name) / "open.json"
+        open_export.write_text(json.dumps({
+            "info": {"id": "ses_open", "directory": str(self.repo)},
+            "messages": [{"info": {"role": "assistant"}, "parts": [{
+                "type": "tool", "tool": "write", "callID": "tool_open",
+                "state": {"status": "completed", "time": {"end": committed_at},
+                          "input": {"filePath": str(open_path), "content": "\n".join(open_lines) + "\n"},
+                          "metadata": {"exists": False}},
+            }]}],
+        }), encoding="utf-8")
+
+        before_audit = json.loads(self.git("ai-lines", "pr", "--base", "main", "--json"))
+        self.assertEqual(before_audit["verified_ai_added_lines"], 0)
+        proof = Path(self.temp.name) / "line-evidence.json"
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", "main", "--exports-only",
+                                    "--qwen-transcript", str(qwen), "--opencode-export", str(open_export),
+                                    "--out", str(proof)))
+        self.assertEqual(audit["matched_commit_lines"], 5)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), original_head)
+        commit = json.loads(self.git("ai-lines", "show-commit", "--evidence-file", str(proof), "--json"))
+        self.assertEqual(commit["by_agent"], {"qwen": 3, "opencode": 2})
+
+        self.git("switch", "main")
+        (self.repo / "outside.py").write_text("unrelated = True\n", encoding="utf-8")
+        self.git("add", "outside.py")
+        self.commit("-m", "An unrelated target commit between open and merge")
+        before = self.git("rev-parse", "HEAD").strip()
+        self.git("merge", "--squash", "topic")
+        qwen_path.write_text("def qwen_price(n):\n    cost = n * 4\n    return cost\n", encoding="utf-8")
+        self.git("add", "qwen.py")
+        self.commit("-m", "Squash with a human adjustment")
+
+        body = Path(self.temp.name) / "body.md"
+        self.git("ai-lines", "pr", "--base", before, "--head", original_head,
+                 "--evidence-file", str(proof), "--body-file", str(body))
+        arguments = ("ai-lines", "landed", "--before", before, "--after", "HEAD",
+                     "--base", before, "--head", original_head, "--evidence-file", str(proof))
+        landed = json.loads(self.git(*arguments, "--json"))
+        self.assertEqual(landed["eligible_added_lines"], 5)
+        self.assertEqual(landed["verified_ai_added_lines"], 4)
+        self.assertEqual(landed["by_agent"], {"qwen": 2, "opencode": 2})
+        self.assertEqual(landed["unknown_source_added_lines"], 1)
+        self.git(*arguments, "--body-file", str(body))
+        self.git(*arguments, "--body-file", str(body))
+        text = body.read_text(encoding="utf-8")
+        self.assertIn("| PR 最终新增源码 | 5 |", text)
+        self.assertIn("| 主干实际新增源码 | 5 |", text)
+        self.assertIn("| 已确认 AI 新增 | 4 |", text)
+        self.assertEqual(text.count("<!-- qwen-ai-lines-landed:start -->"), 1)
+
+    def test_both_agents_can_stamp_a_single_commit(self):
+        self.git("ai-lines", "install", "--agent", "both")
+        self.assertTrue((self.repo / ".opencode/plugins/qwen-ai-lines.js").is_file())
+        self.edit("qwen.py", "paid = True\n")
+        path = self.repo / "open.py"
+        path.write_bytes(b"refund = True\n")
+        event = {"cwd": str(self.repo), "sessionID": "ses_a", "callID": "tool_a",
+                 "filePath": str(path), "originalContent": "", "newContent": "refund = True\n"}
+        self.git("ai-lines", "capture", "--agent", "opencode", data=json.dumps(event).encode())
+        self.git("add", "qwen.py", "open.py")
+        message = self.commit("-m", "Two agents")
+        self.assertIn("AI-Added-Lines: 2\n", message)
+        report = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(report["by_agent"], {"qwen": 1, "opencode": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

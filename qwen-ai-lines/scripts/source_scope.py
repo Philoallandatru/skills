@@ -59,7 +59,7 @@ SOURCE_FILENAMES = frozenset({
 
 # Directory components that disqualify a path outright.
 EXCLUDED_DIRS = frozenset({
-    ".git", ".qwen", "node_modules", "vendor", "dist", "build", "target",
+    ".git", ".qwen", ".opencode", "node_modules", "vendor", "dist", "build", "target",
     "generated", ".venv", "__pycache__",
 })
 

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Qwen Code 代码行统计"
-  short_description: "按 Git 暂存内容标注 AI 代码行数，并为 PR 复算最终保留的行数"
-  default_prompt: "使用 $qwen-ai-lines 为当前仓库启用采集，并把可核实的 AI 新增代码行数写入提交和 PR 说明。"
+  display_name: "AI 代码行统计"
+  short_description: "为提交、PR 和实际合入核算 AI 源码行，支持 Qwen Code 和 OpenCode 会话补审"
+  default_prompt: "使用 $qwen-ai-lines 回查当前 PR 的 Qwen Code 和 OpenCode 写入，分别核对各提交、PR 当前版本和实际合入主干的行数。"

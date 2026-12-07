@@ -65,6 +65,7 @@ def fingerprints(content):
 @dataclass
 class Addition:
     path: str
+    old_blob: str
     blob: str
     tokens: list[str]
     numbers: set[int]  # One-based positions in the new blob.
@@ -103,7 +104,7 @@ def additions(repo, base, tree):
             numbers = set(range(1, len(tokens) + 1))
         numbers = {n for n in numbers if tokens[n - 1]}
         if numbers:
-            yield Addition(path, new, tokens, numbers)
+            yield Addition(path, old if old_mode in ("100644", "100755") else "", new, tokens, numbers)
 
 
 @lru_cache(maxsize=512)
@@ -125,4 +126,4 @@ def origins(repo, rev, change):
                 name = ast.literal_eval("b" + name.decode("ascii"))
             for offset in range(count):
                 if final + offset in change.numbers:
-                    yield sha, os.fsdecode(name), origin + offset
+                    yield final + offset, sha, os.fsdecode(name), origin + offset

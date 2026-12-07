@@ -8,7 +8,7 @@ import uuid
 from functools import lru_cache
 from itertools import groupby
 
-from evidence import compact, ledger, marks_for, project
+from evidence import AGENTS, compact, ledger, marks_for, project_marks
 from git_lines import additions, blob_at, branch, empty_tree, fingerprints, git, origins, revision, tip, value
 
 
@@ -70,37 +70,45 @@ def receipt(repo, sha):
         return None
     msg = git(repo, "show", "-s", "--format=%B", sha)
     meta = fields(repo, msg)
-    if meta.get(b"ai-agent") != b"Qwen Code" or not KEYS.issubset(meta):
+    if not KEYS.issubset(meta):
         return None
-    expected = f"v1 {parent_tree(repo, sha)} {value(repo, 'rev-parse', sha + '^{tree}')}".encode("ascii")
-    if meta[b"ai-snapshot"] != expected:
+    version, _, snapshot = meta[b"ai-snapshot"].partition(b" ")
+    expected = f"{parent_tree(repo, sha)} {value(repo, 'rev-parse', sha + '^{tree}')}".encode("ascii")
+    if version not in {b"v1", b"v2"} or snapshot != expected:
         return None
     try:
-        raw = json.loads(meta[b"ai-line-map"])
-        paths = {}
-        if not isinstance(raw, dict):
+        if version == b"v1" and meta[b"ai-agent"] != b"Qwen Code":
             return None
-        for path, pair in raw.items():
-            blob, nums = pair
-            if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", blob):
-                return None
-            paths[path] = (blob, tuple(intervals(nums)))
-        return paths
-    except (ValueError, TypeError):
+        return parse_line_map(json.loads(meta[b"ai-line-map"]), legacy=version == b"v1")
+    except (ValueError, TypeError, AttributeError):
         return None
+
+
+def parse_line_map(raw, *, legacy=False):
+    paths = {}
+    for path, (blob, agents) in raw.items():
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", blob):
+            raise ValueError("invalid blob")
+        if legacy:
+            agents = {"qwen": agents}
+        if not isinstance(agents, dict) or agents.keys() - AGENTS.keys():
+            raise ValueError("invalid agent attribution")
+        paths[path] = (blob, {agent: tuple(intervals(nums)) for agent, nums in agents.items()})
+    return paths
 
 
 def previous_marks(repo, entries, sha, change):
     if change.path not in entries:
-        return set()
-    blob, spans = entries[change.path]
+        return {}
+    blob, by_agent = entries[change.path]
     if blob_at(repo, sha, change.path) != blob:
-        return set()
+        return {}
     tokens = fingerprints(git(repo, "cat-file", "blob", blob))
     if tokens is None:
-        return set()
-    numbers = {n for a, b in spans for n in range(a, min(b, len(tokens)) + 1)}
-    return project(tokens, change.tokens, numbers)
+        return {}
+    marks = {agent: {n for a, b in spans for n in range(a, min(b, len(tokens)) + 1)}
+             for agent, spans in by_agent.items()}
+    return project_marks(tokens, change.tokens, marks)
 
 
 def stamp(repo, message_file):
@@ -124,41 +132,21 @@ def stamp(repo, message_file):
     prior = (receipt(repo, head) or {}) if amend else {}
     ref = branch(repo)
     files = {}
+    agents = set()
     total = verified = 0
     with ledger(repo) as db:
         for change in additions(repo, base, tree):
             total += len(change.numbers)
             owned = marks_for(db, (ref, head, change.path), change.tokens)
-            owned.update(previous_marks(repo, prior, head, change))
-            confirmed = owned & change.numbers
+            current = set().union(*owned.values())
+            for agent, numbers in previous_marks(repo, prior, head, change).items():
+                owned.setdefault(agent, set()).update(numbers - current)
+            confirmed = {agent: numbers & change.numbers for agent, numbers in owned.items()}
+            confirmed = {agent: numbers for agent, numbers in confirmed.items() if numbers}
             if confirmed:
-                files[change.path] = [change.blob, ranges(confirmed)]
-                verified += len(confirmed)
-    contents = ("Qwen Code", verified, total, f"v1 {base} {tree}", compact(files))
+                files[change.path] = [change.blob, {agent: ranges(numbers) for agent, numbers in confirmed.items()}]
+                verified += len(set().union(*confirmed.values()))
+                agents.update(confirmed)
+    label = ", ".join(AGENTS[agent] for agent in sorted(agents)) or "Unverified"
+    contents = (label, verified, total, f"v2 {base} {tree}", compact(files))
     message_file.write_bytes(trailers(repo, message, contents))
-
-
-def pr_block(repo, base, head):
-    base, head = revision(repo, base), revision(repo, head)
-    common = value(repo, "merge-base", base, head)
-    total = verified = missing = 0
-    for change in additions(repo, common, head):
-        total += len(change.numbers)
-        for sha, path, number in origins(repo, head, change):
-            proof = receipt(repo, sha)
-            if proof is None:
-                missing += 1
-            elif path in proof:
-                blob, spans = proof[path]
-                if blob_at(repo, sha, path) == blob and any(a <= number <= b for a, b in spans):
-                    verified += 1
-    ratio = f"{100 * verified / total:.1f}%" if total else "—"
-    return (
-        f"### AI 代码行数\n\n"
-        f"| 指标 | 行数 |\n| --- | ---: |\n"
-        f"| Qwen Code 已确认新增 | {verified} |\n"
-        f"| PR 最终新增源码 | {total} |\n"
-        f"| 来源未确认 | {total - verified} |\n\n"
-        f"Qwen Code 占比 **{ratio}**。来源未确认的行中，有 {missing} 行来自缺少有效统计记录的提交。\n\n"
-        f"比较范围 `{common[:12]}...{head[:12]}`（共同祖先到 PR 头提交）。"
-    )
