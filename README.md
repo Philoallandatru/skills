@@ -27,3 +27,14 @@ git ai-lines pr --base origin/main --head HEAD --body-file pr-body.md
 团队脚本读取 `ai-code-usage-tracking` 生成的合入快照。`qwen-ai-lines landed --json` 是另一种快照格式，更适合单个 PR 核对或自建汇总。以一个明确的口径生成周期报表，避免同一次合入计入两次。
 
 [行业实践与设计背景](docs/ai-code-lines-industry-research.md)
+
+## 复核式代码审查技能
+
+`review-verify` 面向本地千问 Code 会话，提供并行发现与独立源码复核的代码/PR 审查工作流及配套基准评测套件。
+
+| 内容 | 路径 |
+| --- | --- |
+| 技能入口（`/review-verify`） | [review-verify/SKILL.md](review-verify/.qwen/skills/review-verify/SKILL.md) |
+| 使用说明与题集介绍 | [review-verify/README.md](review-verify/README.md) |
+| 方案研究记录 | [review-verify/RESEARCH.md](review-verify/RESEARCH.md) |
+| 实测结果记录 | [review-verify/RESULTS.md](review-verify/RESULTS.md) |
