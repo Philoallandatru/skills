@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI 代码提交统计"
+  short_description: "记录提交归因并按 Bitbucket 合入差异汇总"
+  default_prompt: "使用 $ai-code-usage-tracking 核对本次提交或 PR 的 AI 代码统计。"

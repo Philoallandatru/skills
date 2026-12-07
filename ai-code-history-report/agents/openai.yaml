@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI 历史代码统计"
+  short_description: "用历史会话和 Git 生成可核验的个人 AI 代码上报表"
+  default_prompt: "使用 $ai-code-history-report 统计我的历史 AI 合入代码，并输出 CSV。"

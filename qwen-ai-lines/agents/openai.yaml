@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI 代码行统计"
+  short_description: "为提交、PR 和实际合入核算 AI 源码行，支持 Qwen Code 和 OpenCode 会话补审"
+  default_prompt: "使用 $qwen-ai-lines 回查当前 PR 的 Qwen Code 和 OpenCode 写入，分别核对各提交、PR 当前版本和实际合入主干的行数。"
