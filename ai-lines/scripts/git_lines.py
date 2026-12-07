@@ -13,6 +13,15 @@ from pathlib import Path
 
 from source_scope import is_source
 
+COMMAND = "ai-lines"
+LEGACY_NAME = "qwen-ai-lines"
+
+
+def attribution_dir(git_dir):
+    directory = git_dir / COMMAND
+    legacy = git_dir / LEGACY_NAME
+    return legacy if legacy.is_dir() and not directory.exists() else directory
+
 
 def git(repo, *args, data=None, optional=False):
     result = subprocess.run(

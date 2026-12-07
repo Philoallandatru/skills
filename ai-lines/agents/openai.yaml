@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI 代码行统计"
+  short_description: "统一初始化、提交、推送和创建 PR，自动写入 AI 行数并支持会话补审"
+  default_prompt: "使用 $ai-lines 初始化或者提交当前改动，推送后创建或更新 PR，并自动填写 AI 行数。"

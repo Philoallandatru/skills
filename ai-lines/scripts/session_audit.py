@@ -3,13 +3,14 @@
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from git_lines import additions, fingerprints, git, value
+from git_lines import additions, attribution_dir, fingerprints, git, value
 from history_sources import collect
 from receipts import parent_tree, ranges
 
 
 def audit_dir(repo):
-    return Path(value(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "qwen-ai-lines" / "audit"
+    common_dir = Path(value(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return attribution_dir(common_dir) / "audit"
 
 
 def unique(tokens, block):

@@ -7,10 +7,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 
-CLI = Path(__file__).resolve().parents[1] / "qwen-ai-lines" / "scripts" / "ai_lines.py"
+CLI = Path(__file__).resolve().parents[1] / "ai-lines" / "scripts" / "ai_lines.py"
+sys.path.insert(0, str(CLI.parent))
+
+from ai_lines import main, supports_config_hooks
+from qwen_settings import json_view
 
 
 class Integration(unittest.TestCase):
@@ -90,6 +97,8 @@ class Integration(unittest.TestCase):
         self.assertIn(b"50.0%", rendered)
         self.assertTrue(rendered.startswith(b"review intro\r\n\r\n"))
         self.assertTrue(rendered.endswith(b"\r\nend note\r\n"))
+        self.assertEqual(rendered.count(b"<!-- ai-lines:start -->"), 1)
+        self.assertNotIn(b"<!-- qwen-ai-lines:start -->", rendered)
         self.cmd(*args, cwd=clone)
         self.assertEqual(rendered, body.read_bytes())
 
@@ -244,11 +253,11 @@ class Integration(unittest.TestCase):
         self.assertIn("| PR 最终新增源码 | 5 |", text)
         self.assertIn("| 主干实际新增源码 | 5 |", text)
         self.assertIn("| 已确认 AI 新增 | 4 |", text)
-        self.assertEqual(text.count("<!-- qwen-ai-lines-landed:start -->"), 1)
+        self.assertEqual(text.count("<!-- ai-lines-landed:start -->"), 1)
 
     def test_both_agents_can_stamp_a_single_commit(self):
         self.git("ai-lines", "install", "--agent", "both")
-        self.assertTrue((self.repo / ".opencode/plugins/qwen-ai-lines.js").is_file())
+        self.assertTrue((self.repo / ".opencode/plugins/ai-lines.js").is_file())
         self.edit("qwen.py", "paid = True\n")
         path = self.repo / "open.py"
         path.write_bytes(b"refund = True\n")
@@ -260,6 +269,109 @@ class Integration(unittest.TestCase):
         self.assertIn("AI-Added-Lines: 2\n", message)
         report = json.loads(self.git("ai-lines", "show-commit", "--json"))
         self.assertEqual(report["by_agent"], {"qwen": 1, "opencode": 1})
+
+    def test_init_preserves_qwen_comments_and_custom_hooks(self):
+        settings = self.repo / ".qwen" / "settings.json"
+        original = (
+            '{\r\n  // Keep the project settings\r\n  "hooks": {\r\n'
+            '    "PostToolUse": [\r\n      /* Existing hook */\r\n'
+            '      {"matcher":"read_file", "hooks":[{"type":"command","command":"echo ok"}]},\r\n'
+            '    ],\r\n  },\r\n  "proxy": "https://example.invalid/path",\r\n}\r\n'
+        ).encode()
+        settings.write_bytes(original)
+        custom = self.repo / "company-hooks"
+        custom.mkdir()
+        policy = custom / "commit-msg"
+        policy.write_bytes(b"#!/bin/sh\nprintf ran > company-hook-ran\n")
+        policy.chmod(0o755)
+        self.git("config", "core.hooksPath", str(custom))
+        self.git("ai-lines", "init")
+        updated = settings.read_bytes()
+        self.git("ai-lines", "init")
+        self.assertEqual(updated, settings.read_bytes())
+        self.assertIn(b"// Keep the project settings\r\n", updated)
+        self.assertIn(b"/* Existing hook */\r\n", updated)
+        config = json.loads(json_view(updated.decode()))
+        self.assertEqual({entry["matcher"] for entry in config["hooks"]["PostToolUse"]},
+                         {"read_file", "^(edit|replace|write_file)$"})
+        self.assertEqual(config["proxy"], "https://example.invalid/path")
+        self.assertEqual(policy.read_bytes(), b"#!/bin/sh\nprintf ran > company-hook-ran\n")
+
+        if supports_config_hooks(self.repo):
+            self.edit("price.py", "rate = 3\n")
+            self.git("ai-lines", "commit", "--stage", "price.py", "-m", "Add a rate")
+            self.assertIn("AI-Added-Lines: 1\n", self.git("log", "-1", "--format=%B"))
+            self.assertTrue((self.repo / "company-hook-ran").exists())
+
+    def test_push_and_publish_updates_github_description(self):
+        remote = Path(self.temp.name) / "remote.git"
+        self.git("init", "--bare", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "origin", "refs/heads/main")
+        self.edit("price.py", "rate = 3\n")
+        self.git("ai-lines", "commit", "--stage", "price.py", "-m", "Add an order rate")
+        self.git("ai-lines", "push")
+        self.assertEqual(self.git("rev-parse", "--symbolic-full-name", "@{upstream}").strip(),
+                         "refs/remotes/origin/topic")
+
+        published = {}
+        writes = []
+        url = "https://github.com/example/repo/pull/2"
+
+        def fake_github(repo, repository, *args):
+            self.assertEqual(repository, "github.com/example/repo")
+            if args[:2] == ("pr", "list"):
+                return json.dumps([{"number": 1, "baseRefName": "main", "isCrossRepository": True},
+                                   *([{"number": 2, "baseRefName": "main", "isCrossRepository": False}]
+                                     if published else [])])
+            if args[:2] == ("repo", "view"):
+                return '{"defaultBranchRef":{"name":"main"}}'
+            if args[:2] == ("pr", "view"):
+                sha = self.git("ls-remote", "origin", "refs/heads/topic").split()[0]
+                return json.dumps({"body": published["body"], "url": url, "headRefOid": sha, "baseRefName": "main"})
+            writes.append(args[:2])
+            published["body"] = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+            return url
+
+        original_directory = Path.cwd()
+        self.addCleanup(os.chdir, original_directory)
+        os.chdir(self.repo)
+        with patch("workflow.github_repository", return_value="github.com/example/repo"), \
+                patch("workflow.gh", side_effect=fake_github), redirect_stdout(StringIO()):
+            main(["pr"])
+            self.assertIn("- Add an order rate", published["body"])
+            self.assertIn("| 已确认 AI 新增 | 1 |", published["body"])
+            main(["pr"])
+            self.assertEqual(writes, [("pr", "create")])
+
+            published["body"] = "Review context\n\n" + published["body"]
+            self.edit("shipping.py", "fixed_fee = 9\n")
+            self.git("ai-lines", "commit", "--stage", "shipping.py", "-m", "Add a shipping fee")
+            with self.assertRaisesRegex(ValueError, "本地 HEAD"):
+                main(["pr"])
+            self.git("ai-lines", "push")
+            main(["pr"])
+            self.assertEqual(writes, [("pr", "create"), ("pr", "edit")])
+            self.assertTrue(published["body"].startswith("Review context\n\n"))
+            self.assertIn("| 已确认 AI 新增 | 2 |", published["body"])
+            self.assertEqual(published["body"].count("<!-- ai-lines:start -->"), 1)
+
+    def test_init_migrates_alias_and_plugin_and_reads_legacy_evidence(self):
+        self.git("ai-lines", "init", "--agent", "both")
+        plugin = self.repo / ".opencode" / "plugins" / "ai-lines.js"
+        legacy_plugin = plugin.with_name("qwen-ai-lines.js")
+        plugin.rename(legacy_plugin)
+        self.edit("rate.py", "rate = 3\n")
+        state = self.repo / ".git" / "ai-lines"
+        legacy_state = state.with_name("qwen-ai-lines")
+        state.rename(legacy_state)
+        self.git("config", "alias.ai-lines", "!python -X utf8 -B old/qwen-ai-lines/scripts/ai_lines.py")
+        self.cmd(sys.executable, "-X", "utf8", "-B", CLI, "init", "--agent", "both")
+        self.assertTrue(plugin.is_file())
+        self.assertFalse(legacy_plugin.exists())
+        self.git("ai-lines", "commit", "--stage", "rate.py", "-m", "Keep captured evidence")
+        self.assertIn("AI-Added-Lines: 1\n", self.git("log", "-1", "--format=%B"))
+        self.assertTrue((legacy_state / "writes.sqlite3").is_file())
 
 
 if __name__ == "__main__":
