@@ -47,7 +47,7 @@ def fields(repo, message):
 
 def trailers(repo, message, contents):
     # Let Git place a temporary trailer around sign-offs, comments and scissors.
-    marker = b"Qwen-Lines-" + uuid.uuid4().hex.encode() + b": insert"
+    marker = b"AI-Lines-" + uuid.uuid4().hex.encode() + b": insert"
     prepared = git(repo, "interpret-trailers", "--no-divider", "--where=end", "--if-missing=add",
                    "--trailer", marker.decode(), data=message)
     lines = prepared.splitlines(keepends=True)
@@ -116,7 +116,8 @@ def stamp(repo, message_file):
     if not git(repo, "stripspace", "--strip-comments", data=message).strip():
         return
     head = tip(repo)
-    mode = value(repo, "config", "--get", "qwenlines.commitmode", optional=True)
+    mode = (value(repo, "config", "--get", "ailines.commitmode", optional=True)
+            or value(repo, "config", "--get", "qwenlines.commitmode", optional=True))
     old_msg = git(repo, "show", "-s", "--format=%B", head) if head else b""
     old_meta = fields(repo, old_msg) if old_msg else {}
     # An unchanged annotated message is the usual native --amend --no-edit case.

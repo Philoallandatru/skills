@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from git_lines import blob_at, branch, fingerprints, git, line_hash, tip, value
+from git_lines import attribution_dir, blob_at, branch, fingerprints, git, line_hash, tip, value
 from source_scope import is_source
 
 AGENTS = {"qwen": "Qwen Code", "opencode": "OpenCode"}
@@ -22,7 +22,7 @@ def compact(obj):
 
 @contextmanager
 def ledger(repo):
-    directory = Path(value(repo, "rev-parse", "--absolute-git-dir")) / "qwen-ai-lines"
+    directory = attribution_dir(Path(value(repo, "rev-parse", "--absolute-git-dir")))
     directory.mkdir(exist_ok=True)
     db = sqlite3.connect(directory / "writes.sqlite3", timeout=12)
     try:

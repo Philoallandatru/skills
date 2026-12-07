@@ -1,9 +1,22 @@
 ---
-name: qwen-ai-lines
-description: 统计 Qwen Code 和 OpenCode 的已确认 AI 新增源码行，分别记录 Git 提交、PR 当前版本和主干实际合入，也可用本地会话补审缺少记录的旧 PR。
+name: ai-lines
+description: 用同一入口初始化 Qwen Code/OpenCode 采集、提交、推送和创建或更新 GitHub PR，自动写入已确认的 AI 行数。也支持旧 PR 补审和实际入库复算。
 ---
 
 # AI 代码行数归因
+
+## 统一命令
+
+用 `$ai-lines init`、`$ai-lines commit`、`$ai-lines push` 或 `$ai-lines pr` 调用此技能时，执行对应的命令。`commit` 使用用户选定的改动，有已暂存改动时按 Git 的暂存结果提交。`pr` 使用已推送的源分支，已有 PR 时只更新统计区块。用户明确提供标题时可一并更新标题。
+
+```sh
+ai-lines init
+ai-lines commit --stage src/order.py -m "实现订单金额校验"
+ai-lines push
+ai-lines pr
+```
+
+`init` 默认合并 Qwen Code 的项目设置并配置 Git。`init --agent both` 同时启用 OpenCode。`commit` 接受普通 Git 提交参数，`--stage PATH` 可以放在最前面并重复指定。已有暂存内容时直接运行 `commit -m "…"` 即可。`push` 推送当前分支，首次会设置 upstream。`pr` 需要已登录的 GitHub CLI，沿用当前分支已有 PR 的目标，或使用仓库默认分支，新建时用提交主题生成描述。要指定其他分支，用 `ai-lines pr --publish --base release`。
 
 | 统计时点 | 实际比较范围 | 命令 |
 | --- | --- | --- |
@@ -13,9 +26,11 @@ description: 统计 Qwen Code 和 OpenCode 的已确认 AI 新增源码行，分
 
 ## 在开发者的工作副本启用
 
-在目标仓库运行 `python -X utf8 -B "<技能目录>/scripts/ai_lines.py" install --agent both`。需要 Python 3.10+ 和 Git。只接入一个工具时传 `--agent qwen` 或 `--agent opencode`。默认安装 Qwen。以后更新本技能时可重新运行安装命令更新项目插件。
+需要 Python 3.10+ 和 Git。首次安装终端命令时运行 `python -X utf8 -B "<技能目录>/scripts/ai_lines.py" install-command --bin-dir "<PATH 内的目录>"`。Windows 生成 PowerShell 启动器，其他平台生成可执行的 shell 启动器。也可在仓库直接调用 `python -X utf8 -B "<技能目录>/scripts/ai_lines.py" init`，以后使用 `git ai-lines` 这个同等入口。旧的 `install` 命令继续可用。
 
-安装器为 Qwen Code 合并 `.qwen/settings.json` 中的 `PostToolUse`，为 OpenCode 安装工作副本内的写入插件，并配置本地 Git 别名 `ai-lines`、`commit-msg` 和 `post-commit`。已有钩子管理器或带注释的 Qwen 配置时，按安装输出接入片段。重启所用工具。Qwen 用 `/hooks` 核对项目钩子状态，OpenCode 需在加载项目插件的模式下运行。旧 PR 补审和干净克隆复算可直接调用 Python 脚本，无需安装采集钩子。[Qwen Code 钩子](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/) · [OpenCode 插件文档](https://opencode.ai/docs/plugins/) · [Git 钩子](https://git-scm.com/docs/githooks)
+已有项目可以重新运行 `ai-lines init` 更新本地入口。原有提交回执和会话补审证据会继续读取，已有 PR 的统计标记在更新正文时迁移。
+
+初始化为 Qwen Code 合并 `.qwen/settings.json` 中的 `PostToolUse`，为 OpenCode 安装工作副本内的写入插件，并配置本地 Git 别名 `ai-lines`、`commit-msg` 和 `post-commit`。设置中的 JSONC 注释会保留。检测到已有 Git 钩子时，支持配置式钩子的 Git 会一并运行两种钩子，旧版本按命令输出接入。重启所用工具。Qwen 首次提示项目钩子时按界面批准，用 `/hooks` 核对状态。OpenCode 需在加载项目插件的模式下运行。旧 PR 补审和干净克隆复算可直接调用 Python 脚本。[Qwen Code 钩子](https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/) · [OpenCode 插件文档](https://opencode.ai/docs/plugins/) · [Git 钩子](https://git-scm.com/docs/git-hook)
 
 ## 提交
 
@@ -32,22 +47,15 @@ git ai-lines show-commit --commit HEAD
 
 ## 创建或更新 PR
 
-使用 PR 的实际目标分支和待推送的 head，确保本地目标引用已更新。先写好业务说明，在创建 PR 前执行下面的统计命令。已有描述文件会保留统计区块以外的内容。只看预览时省略 `--body-file`。
+在 GitHub 仓库执行 `ai-lines push` 后，直接用 `ai-lines pr` 创建或更新。它会从远端核实源和目标的 SHA，把有效新增、已确认 AI 行和占比写入 Description。重复运行会更新同一个统计区块。可以加 `--title "标题"` 或在新建时加 `--draft`。[GitHub CLI](https://cli.github.com/manual/gh_pr_create)
+
+在 Bitbucket、GitLab 或只想本地预览时，通过 `--preview` 生成统计区块。指定 `--body-file` 会把区块写入已有的业务说明文件。
 
 ```sh
-git ai-lines pr --base origin/main --head HEAD --body-file pr-body.md
-gh pr create --base main --head my-feature --title "实现订单金额校验" --body-file pr-body.md
+ai-lines pr --preview --base origin/main --body-file pr-body.md
 ```
 
-更新已有 PR 时，先取回最新正文，再重新生成区块并提交更新。在 Git Bash 或其他 UTF-8 shell 可运行以下命令。在 Windows PowerShell 5.1 中将输出显式保存为 UTF-8 文件。Bitbucket 或 GitLab 可把同一 Markdown 文件作为 PR 或 MR 正文。把临时正文放在工作树之外可以避免误暂存。
-
-```sh
-gh pr view 42 --json body --jq .body > pr-body.md
-git ai-lines pr --base origin/main --head HEAD --body-file pr-body.md
-gh pr edit 42 --body-file pr-body.md
-```
-
-在 CI 或干净克隆，保留完整 Git 历史后可直接运行 `python -X utf8 -B "<技能目录>/scripts/ai_lines.py" pr ...`。PR 新增行从最终差异回查，提交中的中途改写自然退出统计。`pr`、`landed` 和 `show-commit` 都支持 `--json`。
+原有的 `pr --base <目标引用> --head <源SHA>` 预览用法继续有效。在 CI 或干净克隆保留完整 Git 历史即可复算。PR 新增行从最终差异回查。`pr`、`landed` 和 `show-commit` 都支持 `--json`。
 
 ## 合入后复算
 

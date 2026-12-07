@@ -1,4 +1,4 @@
-"""Install the Qwen/Git integration or update a commit or pull request locally."""
+"""Initialize AI line capture, commit, push, or publish a pull request."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from evidence import advance, capture_opencode, capture_qwen
-from git_lines import git, revision, value
+from git_lines import COMMAND, LEGACY_NAME, git, revision, value
 
 
 def atomic_write(path, content):
@@ -35,51 +35,123 @@ def atomic_write(path, content):
         name.unlink(missing_ok=True)
 
 
-def install_qwen(repo):
+def install_qwen(repo, *, strict=False):
+    from qwen_settings import merge_hook
+
     settings = repo / ".qwen" / "settings.json"
     hook = {"matcher": "^(edit|replace|write_file)$",
             "hooks": [{"type": "command", "command": "git ai-lines capture"}]}
     try:
-        config = json.loads(settings.read_text(encoding="utf-8-sig")) if settings.exists() else {}
-        event = config.setdefault("hooks", {}).setdefault("PostToolUse", [])
-        if not isinstance(event, list):
-            raise ValueError("hooks.PostToolUse 需要为数组")
-        if hook not in event:
-            event.append(hook)
-            atomic_write(settings, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-    except (ValueError, AttributeError):
+        raw = settings.read_bytes() if settings.exists() else b""
+        source = raw.decode("utf-8-sig")
+        merged = merge_hook(source, hook)
+        if merged != source:
+            encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+            atomic_write(settings, merged.encode(encoding))
+    except ValueError as error:
+        if strict:
+            raise ValueError(f"请先修正 {settings} 的设置格式。{error}") from error
         print(f"请在现有 {settings} 的 hooks.PostToolUse 数组内加入以下配置。")
         print(json.dumps(hook, indent=2))
     print("重新启动 Qwen，在 /hooks 确认 PostToolUse 已启用。")
 
 
-def install(repo, agent):
+def install_command(directory):
+    directory = directory.expanduser().resolve()
+    interpreter, script = Path(sys.executable), Path(__file__).resolve()
+    if os.name == "nt":
+        def quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        path = directory / f"{COMMAND}.ps1"
+        contents = f"# {COMMAND} launcher\n& {quote(interpreter)} -X utf8 -B {quote(script)} @args\nexit $LASTEXITCODE\n"
+        data = contents.encode("utf-8-sig")
+    else:
+        path = directory / COMMAND
+        command = shlex.join([str(interpreter), "-X", "utf8", "-B", str(script)])
+        contents = f'#!/bin/sh\n# {COMMAND} launcher\nexec {command} "$@"\n'
+        data = contents.encode("utf-8")
+    if path.is_symlink() or (path.exists() and f"# {COMMAND} launcher" not in path.read_text(encoding="utf-8-sig")):
+        raise ValueError(f"该位置已有别的命令 {path}。")
+    atomic_write(path, data)
+    if os.name != "nt":
+        path.chmod(path.stat().st_mode | 0o111)
+    print(path)
+
+
+def owned_alias(command):
+    try:
+        parts = shlex.split(command[1:]) if command.startswith("!") else []
+    except ValueError:
+        return False
+    return len(parts) == 5 and parts[1:4] == ["-X", "utf8", "-B"] and (
+        Path(parts[-1]).parent.name == "scripts" and Path(parts[-1]).name == "ai_lines.py"
+    )
+
+
+def supports_config_hooks(repo):
+    probe = value(repo, "-c", "hook.ai-lines-probe.event=commit-msg",
+                  "-c", "hook.ai-lines-probe.command=true", "hook", "list", "commit-msg", optional=True)
+    return "ai-lines-probe" in probe.splitlines()
+
+
+def install_opencode(repo):
+    directory = repo / ".opencode" / "plugins"
+    content = Path(__file__).with_name("opencode-plugin.js").read_bytes()
+    known_paths = [directory / f"{name}.js" for name in (COMMAND, LEGACY_NAME)]
+    for path in known_paths:
+        if path.is_symlink() or (path.exists() and not path.read_bytes().startswith(content.splitlines()[0])):
+            raise ValueError(f"已有内容不同的 OpenCode 插件 {path}，请先核对。")
+    plugin, legacy = known_paths
+    if not plugin.exists() or plugin.read_bytes() != content:
+        atomic_write(plugin, content)
+    legacy.unlink(missing_ok=True)
+    print(f"已启用 OpenCode 插件 {plugin}，重新启动 OpenCode 加载。")
+
+
+def install(repo, agent, *, init=False):
     command = "!" + shlex.join([Path(sys.executable).as_posix(), "-X", "utf8", "-B",
                                 Path(__file__).resolve().as_posix()])
     alias = value(repo, "config", "--get", "alias.ai-lines", optional=True)
-    if alias and alias != command:
+    if alias and alias != command and not owned_alias(alias):
         raise ValueError("git ai-lines 已指向其他命令，请先核对 git config --get alias.ai-lines。")
     if agent in {"opencode", "both"}:
-        plugin = repo / ".opencode" / "plugins" / "qwen-ai-lines.js"
-        content = Path(__file__).with_name("opencode-plugin.js").read_bytes()
-        installed = plugin.read_bytes() if plugin.exists() else b""
-        if installed and installed != content and not installed.startswith(content.splitlines()[0]):
-            raise ValueError(f"已有内容不同的 OpenCode 插件 {plugin}，请先核对。")
-        if installed != content:
-            atomic_write(plugin, content)
-        print(f"已启用 OpenCode 插件 {plugin}，重新启动 OpenCode 加载。")
+        install_opencode(repo)
     if agent in {"qwen", "both"}:
-        install_qwen(repo)
+        install_qwen(repo, strict=init)
     git(repo, "config", "--local", "alias.ai-lines", command)
     custom = value(repo, "config", "--get", "core.hooksPath", optional=True)
     hooks = Path(value(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
-    for name, action in (("commit-msg", 'git ai-lines stamp "$1"'), ("post-commit", "git ai-lines advance")):
+    use_config_hooks = init and supports_config_hooks(repo)
+    for name, command, forwarded in (("commit-msg", "git ai-lines stamp", ' "$1"'),
+                                     ("post-commit", "git ai-lines advance", "")):
         path = hooks / name
-        script = f"#!/bin/sh\n# qwen-ai-lines\n{action}\n".encode("utf-8")
-        if path.is_file() and path.read_bytes() == script:
+        action = command + forwarded
+        script = f"#!/bin/sh\n# {COMMAND}\n{action}\n".encode("utf-8")
+        previous = path.read_bytes() if path.is_file() else b""
+        legacy_script = script.replace(f"# {COMMAND}\n".encode(), f"# {LEGACY_NAME}\n".encode(), 1)
+        configured = any(
+            command == value(repo, "config", "--get", f"hook.{label}-{name}.command", optional=True)
+            and name == value(repo, "config", "--get", f"hook.{label}-{name}.event", optional=True)
+            for label in (COMMAND, LEGACY_NAME)
+        )
+        if not path.is_symlink() and previous in {script, legacy_script}:
+            if previous == legacy_script:
+                atomic_write(path, script)
             path.chmod(path.stat().st_mode | 0o111)
+        elif configured:
+            continue
         elif custom or path.exists() or path.is_symlink():
-            print(f"接入已有 {name}（{path}）：{action}")
+            if action.encode("utf-8") in previous:
+                continue
+            if use_config_hooks:
+                key = f"hook.{COMMAND}-{name}"
+                git(repo, "config", "--local", f"{key}.command", command)
+                git(repo, "config", "--local", f"{key}.event", name)
+                print(f"已在仓库 Git 配置中接入 {name}")
+            else:
+                print(f"请将命令接入当前 {name}（{path}）")
+                print(action)
         else:
             hooks.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as output:
@@ -88,10 +160,10 @@ def install(repo, agent):
             print(f"已安装 {name}")
 
 
-START = "<!-- qwen-ai-lines:start -->"
-END = "<!-- qwen-ai-lines:end -->"
-LANDED_START = "<!-- qwen-ai-lines-landed:start -->"
-LANDED_END = "<!-- qwen-ai-lines-landed:end -->"
+START = f"<!-- {COMMAND}:start -->"
+END = f"<!-- {COMMAND}:end -->"
+LANDED_START = f"<!-- {COMMAND}-landed:start -->"
+LANDED_END = f"<!-- {COMMAND}-landed:end -->"
 
 
 def upsert_body(path, block, start=START, end=END):
@@ -100,10 +172,13 @@ def upsert_body(path, block, start=START, end=END):
     body = raw[len(bom):].decode("utf-8")
     newline = "\r\n" if "\r\n" in body else "\n"
     section = newline.join([start, *block.splitlines(), end])
-    if start in body or end in body:
-        if body.count(start) != 1 or body.count(end) != 1 or body.index(start) > body.index(end):
+    legacy = (start.replace(COMMAND, LEGACY_NAME, 1), end.replace(COMMAND, LEGACY_NAME, 1))
+    pairs = [(first, last) for first, last in ((start, end), legacy) if first in body or last in body]
+    if pairs:
+        first, last = pairs[0]
+        if len(pairs) != 1 or body.count(first) != 1 or body.count(last) != 1 or body.index(first) > body.index(last):
             raise ValueError("PR 统计区块的标记不完整或重复，请核对正文。")
-        text = body[:body.index(start)] + section + body[body.index(end) + len(end):]
+        text = body[:body.index(first)] + section + body[body.index(last) + len(last):]
     else:
         sep = "" if not body or body.endswith(newline * 2) else newline if body.endswith(newline) else newline * 2
         text = body + sep + section + newline
@@ -176,16 +251,44 @@ def audit(repo, args):
     print(json.dumps({"before": base, "after": head, **summary}, ensure_ascii=False, indent=2))
 
 
+def commit_changes(arguments):
+    paths = []
+    while arguments[:1] == ["--stage"]:
+        if len(arguments) < 2 or arguments[1] == "--":
+            raise ValueError("请为 --stage 提供要暂存的文件路径。")
+        paths.append(arguments[1])
+        arguments = arguments[2:]
+    # Pass the remaining native Git options and pathspecs through unchanged.
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    working_dir = os.environ.get("GIT_PREFIX") or "."
+    if paths:
+        git(working_dir, "add", "--", *paths)
+    commit_mode = "amend" if "--amend" in arguments[:separator] else "normal"
+    return subprocess.call(["git", "-c", "ailines.commitmode=" + commit_mode, "commit",
+                            *arguments], cwd=working_dir)
+
+
 def main(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog=COMMAND, description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("install").add_argument("--agent", choices=("qwen", "opencode", "both"), default="qwen")
+    sub.add_parser("init", help="配置当前仓库的 AI 写入采集和 Git 钩子").add_argument(
+        "--agent", choices=("qwen", "opencode", "both"), default="qwen",
+    )
+    sub.add_parser("install-command", help="在 PATH 目录生成终端启动器").add_argument("--bin-dir", type=Path, required=True)
+    sub.add_parser("push", help="推送当前分支").add_argument("--remote")
     sub.add_parser("capture").add_argument("--agent", choices=("qwen", "opencode"), default="qwen")
     sub.add_parser("advance")
     sub.add_parser("stamp").add_argument("message", type=Path)
-    pr = sub.add_parser("pr")
-    pr.add_argument("--base", required=True, help="PR 的实际目标分支或 SHA")
-    pr.add_argument("--head", default="HEAD")
+    pr = sub.add_parser("pr", help="创建或更新 GitHub PR，或预览统计")
+    pr.add_argument("--base", help="目标分支，预览时也可使用 Git 引用或 SHA")
+    pr.add_argument("--head", help="预览时指定源 SHA，默认 HEAD")
+    mode = pr.add_mutually_exclusive_group()
+    mode.add_argument("--publish", action="store_true", help="发布到 GitHub，可和 --base 一起使用")
+    mode.add_argument("--preview", action="store_true", help="只计算和显示统计")
+    pr.add_argument("--remote", help="发布 PR 时使用的 GitHub 远端")
+    pr.add_argument("--title")
+    pr.add_argument("--draft", action="store_true")
     landed = sub.add_parser("landed", help="按目标分支实际合入区间复算")
     landed.add_argument("--before", required=True)
     landed.add_argument("--after", required=True)
@@ -209,13 +312,13 @@ def main(argv):
     history.add_argument("--exports-only", action="store_true")
     history.add_argument("--lookback-days", type=int, default=30)
     history.add_argument("--out", type=Path, help="将补审行证据写到可复用的 JSON 文件")
-    sub.add_parser("commit", help="传递普通 git commit 参数，可准确识别 --amend 和 -C")
+    sub.add_parser("commit", help="提交已暂存改动，或用 --stage PATH 同时暂存指定文件")
     if argv[:1] == ["commit"]:
-        options = argv[1:argv.index("--")] if "--" in argv else argv[1:]
-        mode = "amend" if "--amend" in options else "normal"
-        return subprocess.call(["git", "-c", "qwenlines.commitmode=" + mode, "commit", *argv[1:]],
-                               cwd=os.environ.get("GIT_PREFIX") or ".")
+        return commit_changes(argv[1:])
     args = parser.parse_args(argv)
+    if args.action == "install-command":
+        install_command(input_path(args.bin_dir))
+        return
     if args.action == "capture":
         handler = capture_opencode if args.agent == "opencode" else capture_qwen
         handler(json.load(sys.stdin.buffer))
@@ -225,8 +328,11 @@ def main(argv):
         repo, "rev-parse", "--is-shallow-repository",
     ) == "true":
         raise ValueError("该工作副本是浅克隆，请补全 Git 历史后复算。")
-    if args.action == "install":
-        install(repo, args.agent)
+    if args.action in {"init", "install"}:
+        install(repo, args.agent, init=args.action == "init")
+    elif args.action == "push":
+        from workflow import push
+        return push(repo, args.remote)
     elif args.action == "advance":
         advance(repo)
     elif args.action == "stamp":
@@ -234,6 +340,19 @@ def main(argv):
         stamp(repo, args.message)
     elif args.action == "backfill":
         audit(repo, args)
+    elif args.action == "pr":
+        local_output = args.head or args.json or args.body_file
+        publishing = args.publish or args.remote or args.title or args.draft
+        if (args.preview and publishing) or (publishing and local_output):
+            parser.error("发布 PR 参数不能与 --preview、--head、--json 或 --body-file 混用。")
+        if publishing or not (args.preview or args.base or local_output):
+            from workflow import publish_pr
+            publish_pr(repo, args, tuple(map(input_path, args.evidence_file)), upsert_body)
+        else:
+            if not args.base:
+                parser.error("预览 PR 时需要明确 --base。")
+            args.head = args.head or "HEAD"
+            show_report(repo, args)
     else:
         show_report(repo, args)
 
@@ -242,4 +361,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except (ValueError, OSError, sqlite3.Error) as error:
-        sys.exit(f"qwen-ai-lines: {error}")
+        sys.exit(f"{COMMAND}: {error}")
