@@ -1,8 +1,9 @@
-"""Initialize AI line capture, commit, push, or publish a pull request."""
+"""Capture AI edits, publish pull requests, or report landed AI lines."""
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 from evidence import advance, capture_opencode, capture_qwen
@@ -312,6 +314,36 @@ def main(argv):
     history.add_argument("--exports-only", action="store_true")
     history.add_argument("--lookback-days", type=int, default=30)
     history.add_argument("--out", type=Path, help="将补审行证据写到可复用的 JSON 文件")
+    team = sub.add_parser("team-report", help="按日期汇总已合入的 GitHub PR 和历史逐行 CSV")
+    team.add_argument("--from", dest="start", required=True, type=date.fromisoformat, help="起始日期，含当天")
+    team.add_argument("--to", dest="end", required=True, type=date.fromisoformat, help="结束日期，含当天")
+    team.add_argument("--branch", help="目标分支，默认 GitHub 默认分支")
+    team.add_argument("--remote", default="origin", help="GitHub 远端，默认 origin")
+    team.add_argument("--history-csv", action="append", default=[], type=Path,
+                      help="逐行 CSV 文件，或包含 local-evidence.csv 的目录，可重复")
+    team.add_argument("--out", type=Path, default=Path("ai-lines-team.csv"), help="输出的团队报表 CSV")
+    inventory = sub.add_parser("inventory", help="扫描本机会话并按 Git 仓库归档文件和写入量")
+    inventory_scope = inventory.add_mutually_exclusive_group()
+    inventory_scope.add_argument("--repo", type=Path, help="指定一个工作副本，默认当前仓库")
+    inventory_scope.add_argument("--all", dest="all_projects", action="store_true", help="盘点全部可读本机项目")
+    inventory.add_argument("--from", dest="start", type=date.fromisoformat, help="起始日期，默认不限")
+    inventory.add_argument("--to", dest="end", type=date.fromisoformat, help="结束日期，默认不限")
+    inventory.add_argument("--out-root", type=Path, help="报表固定根目录")
+    inventory.add_argument("--qwen-home", action="append", default=[], type=Path, help="Qwen 数据目录，可重复")
+    inventory.add_argument("--qwen-transcript", action="append", default=[], type=Path)
+    inventory.add_argument("--opencode-export", action="append", default=[], type=Path)
+    inventory.add_argument("--opencode-db", action="append", default=[], type=Path,
+                           help="只读扫描指定的 OpenCode 数据库，可重复")
+    inventory.add_argument("--exports-only", action="store_true", help="仅读取显式指定的导出")
+    outcome = sub.add_parser("report", help="按仓库归档 Git 提交和 PR 入库报表")
+    outcome.add_argument("--repo", type=Path, help="指定一个工作副本，默认当前仓库")
+    outcome.add_argument("--from", dest="start", required=True, type=date.fromisoformat)
+    outcome.add_argument("--to", dest="end", required=True, type=date.fromisoformat)
+    outcome.add_argument("--remote", default="origin", help="提交所属远端，默认 origin")
+    outcome.add_argument("--branch", help="PR 目标分支，默认远端默认分支")
+    outcome.add_argument("--history-csv", action="append", default=[], type=Path)
+    outcome.add_argument("--out-root", type=Path, help="报表固定根目录")
+    outcome.add_argument("--commits-only", action="store_true", help="仅统计远端可见提交")
     sub.add_parser("commit", help="提交已暂存改动，或用 --stage PATH 同时暂存指定文件")
     if argv[:1] == ["commit"]:
         return commit_changes(argv[1:])
@@ -323,8 +355,12 @@ def main(argv):
         handler = capture_opencode if args.agent == "opencode" else capture_qwen
         handler(json.load(sys.stdin.buffer))
         return
-    repo = Path(value(".", "rev-parse", "--show-toplevel"))
-    if args.action in {"pr", "landed", "backfill", "show-commit"} and value(
+    if args.action == "inventory":
+        from inventory import run
+        return run(args, input_path, atomic_write)
+    source_dir = input_path(args.repo) if args.action == "report" and args.repo else "."
+    repo = Path(value(source_dir, "rev-parse", "--show-toplevel"))
+    if args.action in {"pr", "landed", "backfill", "show-commit", "team-report", "report"} and value(
         repo, "rev-parse", "--is-shallow-repository",
     ) == "true":
         raise ValueError("该工作副本是浅克隆，请补全 Git 历史后复算。")
@@ -340,6 +376,12 @@ def main(argv):
         stamp(repo, args.message)
     elif args.action == "backfill":
         audit(repo, args)
+    elif args.action == "team-report":
+        from team_report import run
+        return run(repo, args, input_path, atomic_write)
+    elif args.action == "report":
+        from outcome_report import run
+        return run(repo, args, input_path, atomic_write)
     elif args.action == "pr":
         local_output = args.head or args.json or args.body_file
         publishing = args.publish or args.remote or args.title or args.draft
@@ -360,5 +402,5 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, sqlite3.Error, csv.Error) as error:
         sys.exit(f"{COMMAND}: {error}")

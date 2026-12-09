@@ -1,13 +1,17 @@
 """Exercise the installed Qwen hook, native Git hooks and portable PR receipts."""
 
+import csv
 import difflib
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -18,10 +22,12 @@ sys.path.insert(0, str(CLI.parent))
 
 from ai_lines import main, supports_config_hooks
 from qwen_settings import json_view
+from team_report import Pull, read_history, report_rows
 
 
 class Integration(unittest.TestCase):
     def setUp(self):
+        self.command_env = {}
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name) / "project with spaces"
@@ -37,7 +43,7 @@ class Integration(unittest.TestCase):
         self.calls = 0
 
     def cmd(self, *args, data=None, cwd=None):
-        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, **self.command_env}
         out = subprocess.run(args, cwd=cwd or self.repo, input=data, capture_output=True, env=env)
         self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
         return out.stdout.decode("utf-8")
@@ -64,6 +70,240 @@ class Integration(unittest.TestCase):
     def commit(self, *args):
         self.git("commit", *args)
         return self.git("log", "-1", "--format=%B")
+
+    def test_fifteen_real_code_commits_and_remote_archive(self):
+        stamp = "2025-12-10T02:00:00+08:00"
+        scenarios = []
+
+        def checked(label, total, ai, *extra):
+            self.commit(*extra, "-m", label)
+            result = json.loads(self.git("ai-lines", "show-commit", "--json"))
+            pair = result["eligible_added_lines"], result["verified_ai_added_lines"]
+            self.assertEqual(pair, (total, ai), label)
+            scenarios.append((label, total, ai))
+
+        def stage(name, content):
+            (self.repo / name).write_bytes(content)
+            self.git("add", "--", name)
+
+        with patch.dict(self.command_env, {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}):
+            self.edit("order.py", "amount = 1\nprice = 2\n")
+            self.git("add", "order.py")
+            checked("01 AI writes new file", 2, 2)
+            stage("manual.py", b"manual = True\n")
+            checked("02 human only", 1, 0)
+            self.edit("partial.py", "staged = 1\nleft = 2\n")
+            stage("partial.py", b"staged = 1\n")
+            (self.repo / "partial.py").write_bytes(b"staged = 1\nleft = 2\n")
+            checked("03 partially staged", 1, 1)
+            self.git("add", "partial.py")
+            checked("04 remaining staged later", 1, 1)
+            self.edit("order.py", "amount = 5\nprice = 2\n")
+            self.git("add", "order.py")
+            checked("05 AI replaces a line", 1, 1)
+            self.edit("order.py", "amount = 10\nprice = 2\n")
+            stage("order.py", b"amount = 12\nprice = 2\n")
+            checked("06 manually overwritten", 1, 0)
+            stage("shell.py", b"shell_result = 1\n")
+            checked("07 no captured shell tool", 1, 0)
+            stage("README.md", b"# Document\n")
+            checked("08 document excluded", 0, 0)
+            self.git("mv", "manual.py", "renamed.py")
+            checked("09 rename excluded", 0, 0)
+            stage("binary.py", b"binary\x00data\n")
+            checked("10 binary excluded", 0, 0)
+            stage("blank.py", b"\n")
+            checked("11 blank-only excluded", 0, 0)
+            self.edit("mixed.py", "mixed = 1\n", mixed=True)
+            self.git("add", "mixed.py")
+            checked("12 mixed tool result excluded", 1, 0)
+            self.edit("bypass.py", "bypass = 1\n")
+            self.git("add", "bypass.py")
+            checked("13 skipped commit hook", 1, 0, "--no-verify")
+            self.edit("cancelled.py", "cancelled = 0\n", event="PostToolUseFailure")
+            self.git("add", "cancelled.py")
+            checked("14 failed write supplies no proof", 1, 0)
+            node = shutil.which("node")
+            if node:
+                self.git("ai-lines", "install", "--agent", "both")
+                runner = Path(self.temp.name) / "invoke.mjs"
+                runner.write_text("""
+import { writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+const directory = process.cwd();
+const { aiLines } = await import(pathToFileURL(resolve(".opencode/plugins/ai-lines.js")));
+const hooks = await aiLines({directory});
+const event = {tool: "write", sessionID: "opencode-sample", callID: "call-create"};
+const output = {args: {filePath: "opencode.py", content: "opencode = 1\\n"}};
+await hooks["tool.execute.before"](event, output);
+await writeFile(output.args.filePath, output.args.content);
+await hooks["tool.execute.after"](event, {metadata: {}});
+""", encoding="utf-8")
+                self.cmd(node, runner)
+                self.git("add", "opencode.py")
+                checked("15 OpenCode before and after hooks", 1, 1)
+            else:
+                self.edit("final.py", "final = 1\n")
+                self.git("add", "final.py")
+                checked("15 final AI write", 1, 1)
+
+        bare = Path(self.temp.name) / "remote.git"
+        self.git("init", "--bare", "-b", "main", str(bare))
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "origin", "topic:main", "topic:also-visible")
+        root = Path(self.temp.name) / "reports"
+        report = json.loads(self.git("ai-lines", "report", "--commits-only", "--from", "2025-12-10",
+                                     "--to", "2025-12-10", "--out-root", str(root)))
+        with Path(report["files"]["commits_csv"]).open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len({row["sha"] for row in rows}), len(scenarios))
+        self.assertEqual(report["stages"][0]["units"], 15)
+        self.assertEqual(report["stages"][0]["eligible_added_lines"], sum(total for _, total, _ in scenarios))
+        self.assertEqual(report["stages"][0]["verified_ai_added_lines"], sum(ai for _, _, ai in scenarios))
+        self.assertIn("AI 代码提交与入库报表", Path(report["files"]["html"]).read_text(encoding="utf-8"))
+
+    def test_inventory_archives_uncommitted_writes_without_exposing_content(self):
+        self.git("remote", "add", "origin", "https://fixture-user@github.com/Example/Orders.git")
+        data = Path(self.temp.name) / "fixture"
+        data.mkdir()
+        before = self.git("rev-parse", "HEAD").strip()
+        destination = self.repo / "draft.py"
+        destination.write_bytes(b"private_fixture = 1\n")
+        qwen_path = self.repo / "qwen.py"
+        qwen_path.write_bytes(b"qwen_draft = 2\n")
+        transcript = data / "qwen.jsonl"
+        stamp = "2026-12-10T02:00:00+08:00"
+        scope = {"sessionId": "qwen-123", "cwd": str(self.repo), "timestamp": stamp}
+        transcript.write_text("\n".join(map(json.dumps, [
+            {**scope, "type": "assistant", "message": {"parts": [{"functionCall": {
+                "id": "qwen-tool", "name": "write_file", "args": {"file_path": str(qwen_path)},
+            }}]}},
+            {**scope, "type": "tool_result", "toolCallResult": {"callId": "qwen-tool", "status": "success",
+                "resultDisplay": {"fileDiff": "--- /dev/null\n+++ b/qwen.py\n@@ -0,0 +1 @@\n+qwen_draft = 2"}}},
+        ])), encoding="utf-8")
+        database = data / "opencode.db"
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+            CREATE TABLE session (id TEXT, directory TEXT);
+            CREATE TABLE message (id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            """)
+            db.execute("INSERT INTO session VALUES (?,?)", ("ses-fixture", str(self.repo)))
+            db.execute("INSERT INTO message VALUES ('m', 1, ?)", ('{"role":"assistant"}',))
+            part = {"type": "tool", "tool": "write", "callID": "oc-tool", "state": {
+                "status": "completed", "time": {"end": stamp},
+                "input": {"filePath": str(destination), "content": "private_fixture = 1\n"},
+                "metadata": {"exists": False},
+            }}
+            db.execute("INSERT INTO part VALUES ('p', 'm', 'ses-fixture', 2, ?)", (json.dumps(part),))
+        db.close()
+        root = Path(self.temp.name) / "reports"
+        command = ("ai-lines", "inventory", "--all", "--exports-only", "--out-root", str(root),
+                   "--qwen-transcript", str(transcript), "--qwen-transcript", str(transcript),
+                   "--opencode-db", str(database), "--from", "2026-12-10", "--to", "2026-12-10")
+        result = json.loads(self.git(*command))
+        self.assertEqual(result["sessions_read"], {"opencode": 1, "qwen": 1})
+        report, = result["reports"]
+        self.assertEqual(report["repository"], "github.com/example/orders")
+        self.assertEqual((report["metrics"]["write_events"], report["metrics"]["source_added_lines"],
+                          report["metrics"]["files_created"]), (2, 2, 2))
+        for file in report["files"].values():
+            self.assertIn("github.com--example--orders", Path(file).relative_to(root.resolve()).parts)
+            text = Path(file).read_text(encoding="utf-8-sig")
+            self.assertNotIn("private_fixture", text)
+            self.assertNotIn("fixture-user", text)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        self.assertIn("?? draft.py", self.git("status", "--porcelain"))
+
+    def test_team_report_cli_merges_git_and_repeated_csv_line_evidence(self):
+        tip = self.git("rev-parse", "main").strip()
+        self.edit("amount.py", "unit_cost = 1\nquantity = 2\n")
+        self.git("add", "amount.py")
+        self.commit("-m", "Add amounts")
+        (self.repo / "other.py").write_bytes(b"value = 3\nunknown = 4\n")
+        self.git("add", "other.py")
+        self.commit("-m", "Add other values")
+        original = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "main")
+        self.git("merge", "--squash", original)
+        self.commit("-m", "Squash PR #16")
+        after = self.git("rev-parse", "HEAD").strip()
+        self.git("remote", "add", "origin", "https://github.com/example/repo")
+        history = Path(self.temp.name) / "history"
+        history.mkdir()
+        rows = (
+            "integration_sha,git_author_sha,file,line,tool,evidence\n"
+            f"{after},{after},amount.py,1,qwen,qwen/test\n"
+            f"{after},{after},other.py,1,opencode,opencode/test\n"
+            f"{after},{after},other.py,99,qwen,qwen/invalid-line\n"
+        )
+        (history / "local-evidence.csv").write_text(rows, encoding="utf-8-sig")
+        (history / "duplicate.csv").write_text(rows, encoding="utf-8-sig")
+        out = Path(self.temp.name) / "team.csv"
+
+        def github(repo, repository, *args):
+            self.assertEqual(repository, "github.com/example/repo")
+            if args[:2] == ("repo", "view"):
+                return '{"defaultBranchRef":{"name":"main"}}'
+            self.assertEqual(args[0], "api")
+            self.assertIn("base=main", args[1])
+            self.assertIn("--paginate", args)
+            item = {"number": 16, "head_sha": original, "merge_commit_sha": after,
+                    "merged_at": "2026-12-09T16:01:00Z"}
+            return "\n".join(map(json.dumps, [item, {**item, "number": 17, "merged_at": "2026-12-09T15:59:59Z"}]))
+
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with patch("team_report.gh", side_effect=github), \
+                    patch("team_report.fetch_target", return_value=after), redirect_stdout(StringIO()):
+                status = main(["team-report", "--from", "2026-12-10", "--to", "2026-12-10",
+                               "--history-csv", str(history), "--history-csv", str(history / "duplicate.csv"),
+                               "--out", str(out)])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(status, 0)
+        with out.open(encoding="utf-8-sig", newline="") as stream:
+            summary, landing = list(csv.DictReader(stream))
+        self.assertEqual((landing["pr_numbers"], landing["before"], landing["after"]), ("16", tip, after))
+        self.assertEqual((summary["eligible_added_lines"], summary["verified_ai_added_lines"],
+                          summary["unknown_source_added_lines"]), ("4", "3", "1"))
+        self.assertEqual((summary["git_ai_added_lines"], summary["history_ai_added_lines"],
+                          summary["overlap_ai_added_lines"]), ("2", "2", "1"))
+
+    def test_team_report_rebase_uses_whole_update_and_deduplicates_shared_landings(self):
+        (self.repo / "historical.py").write_bytes(b"rate = 1\n")
+        self.git("add", "historical.py")
+        self.commit("-m", "First PR commit")
+        first = self.git("rev-parse", "HEAD").strip()
+        self.edit("attributed.py", "tax = 2\n")
+        self.git("add", "attributed.py")
+        self.commit("-m", "Second PR commit")
+        head = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "main")
+        (self.repo / "unrelated.py").write_bytes(b"unrelated = True\n")
+        self.git("add", "unrelated.py")
+        self.commit("-m", "Advance main")
+        before = self.git("rev-parse", "HEAD").strip()
+        self.git("cherry-pick", first, head)
+        after = self.git("rev-parse", "HEAD").strip()
+        intermediate = self.git("rev-parse", "HEAD^").strip()
+        self.assertNotEqual(intermediate, first)
+        path = Path(self.temp.name) / "history.csv"
+        path.write_text("integration_sha,file,line,tool\n" f"{intermediate},historical.py,1,opencode\n",
+                        encoding="utf-8")
+        stamp = datetime(2026, 12, 10, tzinfo=timezone.utc)
+        rows = report_rows(self.repo, "origin", "github.com/example/repo", "main", after, [
+            Pull(7, stamp, head, after), Pull(8, stamp, head, after),
+            Pull(9, stamp, head, "1" * 40),
+        ], read_history([path]), date(2026, 12, 10), date(2026, 12, 10))
+        summary, landing, unresolved = rows
+        self.assertEqual((landing["pr_numbers"], landing["before"], landing["after"]), ("7 8", before, after))
+        self.assertEqual((summary["status"], summary["eligible_added_lines"], summary["verified_ai_added_lines"]),
+                         ("partial", 2, 2))
+        self.assertEqual((summary["git_ai_added_lines"], summary["history_ai_added_lines"]), (1, 1))
+        self.assertEqual((unresolved["pr_numbers"], unresolved["status"]), (9, "unresolved"))
 
     def test_partial_staging_rewrite_and_clean_clone(self):
         filename = "含 空格.py"

@@ -34,13 +34,19 @@ class Write:
     completed_at: int
     event_id: str
     hunk: Hunk
+    session: str = ""
+    directory: str = ""
+    created: bool = False
+    measured: bool = True
 
 
 @dataclass
 class History:
+    inventory: bool = False
     by_path: dict[str, set[Write]] = field(default_factory=lambda: defaultdict(set))
     sessions: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     gaps: Counter[str] = field(default_factory=Counter)
+    directories: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def code_lines(text: str) -> tuple[str, ...]:
@@ -109,12 +115,14 @@ def paths(value: str):
     return PureWindowsPath(value) if re.match(r"^(?:[A-Za-z]:|\\\\)", value) else PurePosixPath(value)
 
 
-def within(value: str | None, roots: tuple[str, ...]):
+def within(value: str | None, roots: tuple[str, ...] | None):
     if not isinstance(value, str) or not value:
         return None
     path = paths(value)
     if not path.is_absolute() or ".." in path.parts:
         return None
+    if roots is None:
+        return path
     for root in roots:
         root_path = paths(root)
         if type(path) is type(root_path) and path.is_relative_to(root_path):
@@ -136,7 +144,7 @@ def within(value: str | None, roots: tuple[str, ...]):
     return None
 
 
-def project_file(value, cwd, roots: tuple[str, ...]) -> str | None:
+def project_file(value, cwd, roots: tuple[str, ...] | None) -> str | None:
     if not isinstance(value, str) or not value or "\x00" in value:
         return None
     path = paths(value)
@@ -148,12 +156,13 @@ def project_file(value, cwd, roots: tuple[str, ...]) -> str | None:
     if relative is not None and relative.parts and ".." not in relative.parts:
         # A root-relative path must remain relative even when a Windows path
         # is encountered in an export produced on another operating system.
-        if not relative.is_absolute() and not relative.drive:
+        if (roots is None and relative.is_absolute()) or (not relative.is_absolute() and not relative.drive):
             return relative.as_posix()
     return None
 
 
-def add_write(history, source, event_id, completed_at, path, patch="", new_file=None):
+def add_write(history, source, event_id, completed_at, path, patch="", new_file=None, *,
+              session="", directory=None, created=False):
     if completed_at is None or not path:
         history.gaps[f"{source}_unscoped_write"] += 1
         return
@@ -163,9 +172,25 @@ def add_write(history, source, event_id, completed_at, path, patch="", new_file=
         parts = [Hunk((), lines, tuple(range(len(lines))), 1, 0, ())]
     if not parts:
         history.gaps[f"{source}_missing_patch"] += 1
+    created = created or (history.inventory and isinstance(patch, str) and any(
+        line.startswith("new file mode ") or line.rstrip("\r") == "--- /dev/null"
+        for line in patch.splitlines()
+    ))
+    if history.inventory and not parts:
+        history.by_path[path].add(Write(source, completed_at, event_id, Hunk((), (), (), 0, 0, ()),
+                                        str(session), directory or "", created, measured=False))
     for part in parts:
-        if part.added:
-            history.by_path[path].add(Write(source, completed_at, event_id, part))
+        if part.added or (history.inventory and (part.removed or created)):
+            write = (Write(source, completed_at, event_id, part, str(session), directory or "", created)
+                     if history.inventory else Write(source, completed_at, event_id, part))
+            history.by_path[path].add(write)
+
+
+def remember_session(history, tool, session, cwd):
+    session = str(session)
+    history.sessions[tool].add(session)
+    if history.inventory and isinstance(cwd, str) and cwd:
+        history.directories[tool, session] = cwd
 
 
 def opencode_writes(data, roots, history, cwd_hint=None):
@@ -180,7 +205,7 @@ def opencode_writes(data, roots, history, cwd_hint=None):
     if cwd and within(cwd, roots) is None:
         history.gaps["opencode_outside_repo"] += 1
         return
-    history.sessions["opencode"].add(str(info["id"]))
+    remember_session(history, "opencode", info["id"], cwd)
     for item in messages:
         item = mapping(item)
         message = mapping(item.get("info")) or item
@@ -210,11 +235,12 @@ def opencode_writes(data, roots, history, cwd_hint=None):
                     history.gaps["opencode_missing_patch"] += 1
                 for raw_file in files:
                     file = mapping(raw_file)
-                    if file.get("type") == "delete":
+                    if file.get("type") == "delete" and not history.inventory:
                         continue
                     path = project_file(file.get("movePath") or file.get("filePath"), cwd, roots)
                     add_write(history, "opencode", event_id, completed, path,
-                              file.get("patch") or file.get("diff"))
+                              file.get("patch") or file.get("diff"), session=info["id"], directory=cwd,
+                              created=file.get("type") in ("add", "create"))
                 continue
             filediff = mapping(meta.get("filediff"))
             path = project_file(
@@ -223,7 +249,9 @@ def opencode_writes(data, roots, history, cwd_hint=None):
             )
             new_content = params.get("content") if tool == "write" and meta.get("exists") is False else None
             add_write(history, "opencode", event_id, completed, path,
-                      filediff.get("patch") or meta.get("diff"), new_content)
+                      filediff.get("patch") or meta.get("diff"), new_content,
+                      session=info["id"], directory=cwd,
+                      created=tool == "write" and meta.get("exists") is False)
 
 
 def qwen_writes(file: Path, roots, history, cwd_hint=None):
@@ -246,7 +274,7 @@ def qwen_writes(file: Path, roots, history, cwd_hint=None):
             if cwd and within(cwd, roots) is None:
                 continue
             session = str(session)
-            history.sessions["qwen"].add(session)
+            remember_session(history, "qwen", session, cwd)
             parts = records(mapping(entry.get("message")).get("parts"))
             if entry.get("type") == "assistant":
                 for raw in parts:
@@ -280,7 +308,8 @@ def qwen_writes(file: Path, roots, history, cwd_hint=None):
                 continue
             path = project_file(params.get("file_path") or display.get("filePath"), call_cwd or cwd, roots)
             add_write(history, "qwen", call_id, timestamp(entry.get("timestamp")),
-                      path, display.get("fileDiff"))
+                      path, display.get("fileDiff"), session=session, directory=call_cwd or cwd,
+                      created=display.get("isNewFile") is True)
     if not valid:
         history.gaps["qwen_unsupported_transcript"] += 1
 
@@ -302,7 +331,7 @@ def local_command(program, args, directory):
         return standard_output.read().decode("utf-8-sig", errors="replace")
 
 
-def discover_opencode(repo, roots, cutoff, history, updated_after=None):
+def discover_opencode(repo, roots, cutoff, history, updated_after=None, *, limit=RECORD_LIMIT):
     program = shutil.which("opencode")
     if not program:
         history.gaps["opencode_cli_unavailable"] += 1
@@ -311,7 +340,9 @@ def discover_opencode(repo, roots, cutoff, history, updated_after=None):
     major = re.search(r"\b(\d+)\.\d+\.\d+\b", version)
     v1 = major is not None and major[1] == "1"
     prefix = ["--pure"] if v1 else []
-    list_args = ["session", "list", "--format", "json", "--max-count", str(RECORD_LIMIT)]
+    list_args = ["session", "list", "--format", "json"]
+    if limit is not None:
+        list_args.extend(("--max-count", str(limit)))
     listing = local_command(program, [*prefix, *list_args], repo)
     if listing is None and prefix:
         prefix = []
@@ -324,7 +355,7 @@ def discover_opencode(repo, roots, cutoff, history, updated_after=None):
     except json.JSONDecodeError:
         history.gaps["opencode_list_failed"] += 1
         return
-    if len(entries) >= RECORD_LIMIT:
+    if limit is not None and len(entries) >= limit:
         history.gaps["opencode_list_limit"] += 1
     for raw in entries:
         session = mapping(raw)

@@ -56,9 +56,12 @@ def github_repository(url):
 
 
 def gh(repo, repository, *args):
-    command = ["gh", "repo", "view", repository, *args[2:]] if args[:2] == ("repo", "view") else [
-        "gh", *args, "--repo", repository,
-    ]
+    if args[:2] == ("repo", "view"):
+        command = ["gh", "repo", "view", repository, *args[2:]]
+    elif args[:1] == ("api",):
+        command = ["gh", *args, "--hostname", repository.split("/", 1)[0]]
+    else:
+        command = ["gh", *args, "--repo", repository]
     try:
         result = subprocess.run(command, cwd=repo,
                                 capture_output=True, encoding="utf-8", errors="replace")
