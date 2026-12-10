@@ -2,7 +2,7 @@
 
 这套技能支持 Qwen Code 和 OpenCode。提交记录本次新增行，PR 标注最终保留的代码，团队报表按实际合入目标分支的记录汇总。已确认 AI 行来自成功写入的工具证据和 Git diff，证据不足的新增行保留为来源未确认。
 
-[使用手册](ai-lines/references/guide.md) · [团队技术提案](ai-lines/references/proposal.md)
+[使用手册](ai-lines/references/guide.md) · [团队 AI 代码归因与工作效能统计提案（Markdown）](ai-lines/references/proposal.md)
 
 | 使用场景 | 技能 |
 | --- | --- |
