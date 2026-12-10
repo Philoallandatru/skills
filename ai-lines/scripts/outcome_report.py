@@ -36,13 +36,13 @@ def visible_commits(repo, remote, start, end):
     return sorted(commits)
 
 
-def commit_rows(repo, commits):
+def commit_rows(repo, commits, evidence_files=()):
     rows = []
     for stamp, sha in commits:
         base = value(repo, "rev-parse", "--verify", f"{sha}^1^{{tree}}", optional=True)
         if not base:
             base = value(repo, "hash-object", "-w", "-t", "tree", "--stdin", data=b"")
-        result = snapshot(repo, "commit", base, sha, (), history={})
+        result = snapshot(repo, "commit", base, sha, evidence_files)
         rows.append({"sha": sha, "committed_at": stamp.isoformat(),
                      **{field: result[field] for field in COUNTS}})
     return rows
@@ -63,6 +63,7 @@ def run(repo, args, input_path, atomic_write):
     if args.commits_only and (args.history_csv or args.branch):
         raise ValueError("--history-csv 和 --branch 用于 PR 入库统计。")
     identity = git_identity(repo, args.remote)
+    evidence_files = tuple(map(input_path, args.evidence_file))
     landing_status = "not_requested"
     landings = []
     target = None
@@ -74,9 +75,10 @@ def run(repo, args, input_path, atomic_write):
         history = read_history(map(input_path, args.history_csv))
         pulls = merged_pulls(repo, remote, target, args.start, args.end)
         tip = fetch_target(repo, args.remote, target)
-        landings = report_rows(repo, args.remote, remote, target, tip, pulls, history, args.start, args.end)
+        landings = report_rows(repo, args.remote, remote, target, tip, pulls, history, args.start, args.end,
+                               evidence_files=evidence_files)
         landing_status = landings[0]["status"]
-    commits = commit_rows(repo, visible_commits(repo, args.remote, args.start, args.end))
+    commits = commit_rows(repo, visible_commits(repo, args.remote, args.start, args.end), evidence_files)
     stages = [stage("远端可见 Git 提交", commits)]
     if landings:
         stages.append(stage("GitHub PR 实际入库", landings[:1],

@@ -225,6 +225,13 @@ await hooks["tool.execute.after"](event, {metadata: {}});
         self.git("add", "other.py")
         self.commit("-m", "Add other values")
         original = self.git("rev-parse", "HEAD").strip()
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        delta = "@@ -0,0 +1,2 @@\n+value = 3\n+unknown = 4"
+        transcript = self.qwen_history(self.repo / "other.py", [(stamp, {"fileDiff": delta})])
+        evidence = self.repo.parent / "backfill.json"
+        backfill = ("ai-lines", "backfill", "--base", tip, "--head", original, "--exports-only",
+                    "--qwen-transcript", transcript)
+        self.git(*backfill, "--out", evidence)
         self.git("switch", "main")
         self.git("merge", "--squash", original)
         self.commit("-m", "Squash PR #16")
@@ -260,6 +267,7 @@ await hooks["tool.execute.after"](event, {metadata: {}});
                     patch("team_report.fetch_target", return_value=after), redirect_stdout(StringIO()):
                 status = main(["team-report", "--from", "2026-12-10", "--to", "2026-12-10",
                                "--history-csv", str(history), "--history-csv", str(history / "duplicate.csv"),
+                               "--evidence-file", str(evidence), "--evidence-file", str(evidence),
                                "--out", str(out)])
         finally:
             os.chdir(cwd)
@@ -268,9 +276,14 @@ await hooks["tool.execute.after"](event, {metadata: {}});
             summary, landing = list(csv.DictReader(stream))
         self.assertEqual((landing["pr_numbers"], landing["before"], landing["after"]), ("16", tip, after))
         self.assertEqual((summary["eligible_added_lines"], summary["verified_ai_added_lines"],
-                          summary["unknown_source_added_lines"]), ("4", "3", "1"))
+                          summary["unknown_source_added_lines"]), ("4", "4", "0"))
         self.assertEqual((summary["git_ai_added_lines"], summary["history_ai_added_lines"],
-                          summary["overlap_ai_added_lines"]), ("2", "2", "1"))
+                          summary["overlap_ai_added_lines"]), ("2", "3", "1"))
+        self.git(*backfill)
+        local, _ = report_rows(self.repo, "origin", "github.com/example/repo", "main", after,
+                               [Pull(16, datetime.fromisoformat("2026-12-10T00:01:00+08:00"), original, after)],
+                               {}, date(2026, 12, 10), date(2026, 12, 10))
+        self.assertEqual((local["verified_ai_added_lines"], local["history_ai_added_lines"]), (4, 2))
 
     def test_team_report_rebase_uses_whole_update_and_deduplicates_shared_landings(self):
         (self.repo / "historical.py").write_bytes(b"rate = 1\n")
@@ -367,6 +380,70 @@ await hooks["tool.execute.after"](event, {metadata: {}});
         self.assertIn("Qwen Code 已确认新增 | 1 |", preview)
         self.assertIn("PR 最终新增源码 | 5 |", preview)
         self.assertIn("1 行来自缺少有效统计记录", preview)
+
+    def test_landed_follows_rename_and_recovers_only_surviving_lines(self):
+        lines = [
+            "order_subtotal = item_price * item_quantity",
+            "shipping_amount = shipping_rate * shipment_weight",
+            "tax_amount = order_subtotal * regional_tax_rate",
+            "discount_amount = order_subtotal * customer_discount",
+            "amount_due = order_subtotal + shipping_amount + tax_amount - discount_amount",
+        ]
+        self.edit("order.py", "\n".join(lines) + "\n")
+        self.git("add", "order.py")
+        self.commit("-m", "Write order totals")
+        source = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "main")
+        before = self.git("rev-parse", "HEAD").strip()
+        self.git("merge", "--squash", "topic")
+        self.git("mv", "order.py", "billing.py")
+        lines[2] = "tax_amount = calculate_tax(order_subtotal)"
+        (self.repo / "billing.py").write_bytes(("\n".join(lines) + "\n").encode())
+        self.git("add", "billing.py")
+        self.commit("-m", "Squash with a rename and one human edit")
+        self.assertRegex(self.git("diff", "--name-status", "-M", source, "HEAD"), r"R\d+\torder\.py\tbilling\.py")
+        report = json.loads(self.git("ai-lines", "landed", "--before", before, "--after", "HEAD",
+                                     "--base", before, "--head", source, "--json"))
+        self.assertEqual(report["eligible_added_lines"], 5)
+        self.assertEqual(report["verified_ai_added_lines"], 4)
+        self.assertEqual(report["by_agent"], {"qwen": 4})
+
+        self.git("switch", "-c", "copy-landing", before)
+        self.git("merge", "--squash", "topic")
+        shutil.copyfile(self.repo / "order.py", self.repo / "order_copy.py")
+        self.git("add", "order_copy.py")
+        self.commit("-m", "Add a manual copy while keeping the original file")
+        report = json.loads(self.git("ai-lines", "landed", "--before", before, "--after", "HEAD",
+                                     "--base", before, "--head", source, "--json"))
+        self.assertEqual(report["eligible_added_lines"], 10)
+        self.assertEqual(report["verified_ai_added_lines"], 5)
+
+    def test_commit_follows_tracked_rename_after_an_ai_edit(self):
+        lines = [
+            "keep_this_long_config_line = existing_configuration",
+            "keep_another_long_config_line = other_configuration",
+            "retain_a_third_long_config_line = named_configuration",
+        ]
+        (self.repo / "config.py").write_bytes(("\n".join(lines) + "\n").encode())
+        self.git("add", "config.py")
+        self.commit("-m", "Add existing configuration")
+        self.edit("config.py", "\n".join([*lines, "ai_one = 1", "ai_two = 2", "pending = 3"]) + "\n")
+        self.git("mv", "config.py", "settings.py")
+        staged = ("\n".join([*lines, "ai_one = 1", "human_two = 3"]) + "\n").encode()
+        path = self.repo / "settings.py"
+        path.write_bytes(staged)
+        self.git("add", "settings.py")
+        path.write_bytes(staged + b"pending = 3\n")
+        self.commit("-m", "Rename configuration and update one line")
+        report = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(report["eligible_added_lines"], 2)
+        self.assertEqual(report["verified_ai_added_lines"], 1)
+
+        self.git("add", "settings.py")
+        self.commit("-m", "Include the previously unstaged line")
+        report = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(report["eligible_added_lines"], 1)
+        self.assertEqual(report["verified_ai_added_lines"], 1)
 
     def test_rename_diverged_base_and_empty_pr(self):
         self.edit("original.py", "def total():\n    return 4\n")
@@ -494,6 +571,180 @@ await hooks["tool.execute.after"](event, {metadata: {}});
         self.assertIn("| 主干实际新增源码 | 5 |", text)
         self.assertIn("| 已确认 AI 新增 | 4 |", text)
         self.assertEqual(text.count("<!-- ai-lines-landed:start -->"), 1)
+
+    def test_backfill_matches_a_write_under_the_original_name(self):
+        path = self.repo / "before.py"
+        lines = [f"existing_configuration_{n} = load_configuration({n})" for n in range(9)]
+        path.write_bytes(("\n".join(lines) + "\n").encode())
+        self.git("add", path.name)
+        self.commit("-m", "Existing configuration")
+        base = self.git("rev-parse", "HEAD").strip()
+        added = ["ai_configuration = apply_defaults()", *lines]
+        patch = "\n".join(difflib.unified_diff(lines, added, lineterm=""))
+        self.git("mv", path.name, "after.py")
+        added[-1] = "manual_configuration = read_user_settings()"
+        (self.repo / "after.py").write_bytes(("\n".join(added) + "\n").encode())
+        self.git("add", "after.py")
+        self.commit("--no-verify", "-m", "Historical rename with two separated edits")
+        prefix = {"sessionId": "rename", "cwd": str(self.repo),
+                  "timestamp": int(self.git("show", "-s", "--format=%ct").strip())}
+        transcript = Path(self.temp.name) / "qwen.jsonl"
+        transcript.write_text("\n".join(map(json.dumps, (
+            {**prefix, "type": "assistant", "message": {"parts": [{"functionCall": {
+                "id": "edit-old-path", "name": "edit", "args": {"file_path": str(path)},
+            }}]}},
+            {**prefix, "type": "tool_result", "toolCallResult": {
+                "callId": "edit-old-path", "status": "success", "resultDisplay": {"fileDiff": patch},
+            }},
+        ))), encoding="utf-8")
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", str(transcript)))
+        self.assertEqual(audit["matched_commit_lines"], 1)
+        report = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(report["eligible_added_lines"], 2)
+        self.assertEqual(report["verified_ai_added_lines"], 1)
+
+        root = CLI.parents[2]
+        exports = ("--exports-only", "--qwen-transcript", transcript)
+        history = root / "ai-code-history-report" / "scripts" / "report_history.py"
+        destination = Path(self.temp.name) / "personal"
+        self.cmd(sys.executable, "-X", "utf8", "-B", history, "--target", "HEAD", "--repo-id", "TEAM/repo",
+                 "--from", "2000-01-01", "--to", "2099-12-31", "--employee", "E001", "--out", destination, *exports)
+        with (destination / "local-evidence.csv").open(encoding="utf-8-sig", newline="") as stream:
+            line, = csv.DictReader(stream)
+        self.assertEqual((line["file"], line["line"]), ("after.py", "1"))
+
+        tracking = root / "ai-code-usage-tracking" / "scripts" / "track_usage.py"
+        python = (sys.executable, "-X", "utf8", "-B", tracking)
+        self.cmd(*python, "install", "--manual", "--repo-id", "TEAM/repo", "--employee", "E001")
+        receipt = self.cmd(*python, "record", *exports)
+        self.assertEqual(json.loads(receipt.split(maxsplit=1)[1])["verified_ai_added_lines"], 1)
+
+    def qwen_history(self, path, events):
+        transcript = Path(self.temp.name) / "qwen.jsonl"
+        entries = []
+        for number, (stamp, display) in enumerate(events, 1):
+            info = {"cwd": str(self.repo), "sessionId": "historical-edits", "timestamp": stamp}
+            call_id = f"call-{number}"
+            entries.extend([
+                {**info, "type": "assistant", "message": {"parts": [{"functionCall": {
+                    "id": call_id, "name": "edit", "args": {"file_path": str(path)},
+                }}]}},
+                {**info, "type": "tool_result", "toolCallResult": {
+                    "callId": call_id, "status": "success", "resultDisplay": display,
+                }},
+            ])
+        transcript.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+        return transcript
+
+    def test_backfill_recovers_survivors_of_a_partially_rewritten_hunk(self):
+        path = self.repo / "settings.py"
+        before = ["header = read_settings()", "footer = close_settings()"]
+        written = [before[0], *[f"settings_{i} = configure({i})" for i in range(1, 6)], before[-1]]
+        path.write_bytes(("\n".join(before) + "\n").encode())
+        self.git("add", path.name)
+        self.commit("-m", "Existing file")
+        base = self.git("rev-parse", "HEAD").strip()
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        patch = "\n".join(difflib.unified_diff(before, written, lineterm=""))
+        transcript = self.qwen_history(path, [(stamp, {"fileDiff": patch})])
+        written[3] = "settings_3 = configure_by_hand()"
+        path.write_bytes(("\n".join(written) + "\n").encode())
+        self.git("add", path.name)
+        self.commit("--no-verify", "-m", "Save AI and human changes in the same patch")
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", transcript))
+        self.assertEqual(audit["matched_commit_lines"], 4)
+        self.assertEqual(audit["unmatched_commit_lines"], 1)
+        self.assertEqual(audit["unmatched_write_hunks"], 0)
+        report = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(report["eligible_added_lines"], 5)
+        self.assertEqual(report["verified_ai_added_lines"], 4)
+
+        transcript = self.qwen_history(path, [(stamp, {
+            "fileDiffTruncated": True, "originalContent": "\n".join(before) + "\n",
+            "newContent": "\n".join([*written[:3], "settings_3 = configure(3)", *written[4:]]) + "\n",
+        })])
+        transcript.write_bytes(b"\xff\n" + transcript.read_bytes())
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", transcript))
+        self.assertEqual(audit["matched_commit_lines"], 4)
+        self.assertEqual(audit["gaps"]["qwen_invalid_record"], 1)
+
+    def test_backfill_replays_old_and_sequential_writes_without_reviving_deleted_lines(self):
+        path = self.repo / "history.py"
+        self.command_env.update(GIT_AUTHOR_DATE="2026-09-03T01:00:00Z", GIT_COMMITTER_DATE="2026-09-03T01:00:00Z")
+        old = ["header = initialize()", "footer = finalize()"]
+        initial = [old[0], "alpha = use_first()", "beta = use_second()", "retired = legacy()", old[-1]]
+        edited = [old[0], "alpha = use_first()", "beta = use_latest()", old[-1]]
+        path.write_bytes(("\n".join(old) + "\n").encode())
+        self.git("add", path.name)
+        self.commit("-m", "Existing file")
+        base = self.git("rev-parse", "HEAD").strip()
+        events = [(stamp, {"fileDiff": "\n".join(difflib.unified_diff(before, after, lineterm=""))})
+                  for stamp, before, after in [("2026-09-03T08:00:00Z", old, initial),
+                                               ("2026-09-03T08:00:00Z", initial, edited)]]
+        transcript = self.qwen_history(path, events)
+        edited.insert(-1, "retired = legacy()")
+        path.write_bytes(("\n".join(edited) + "\n").encode())
+        self.git("add", path.name)
+        self.command_env.update(GIT_AUTHOR_DATE="2026-12-03T01:00:00Z", GIT_COMMITTER_DATE="2026-12-03T01:00:00Z")
+        self.commit("--no-verify", "-m", "Land old work with a manual re-addition")
+        args = ("ai-lines", "backfill", "--base", base, "--exports-only", "--qwen-transcript", transcript)
+        limited = json.loads(self.git(*args, "--lookback-days", "30"))
+        self.assertEqual(limited["matched_commit_lines"], 0)
+        audit = json.loads(self.git(*args, "--qwen-transcript", transcript))
+        self.assertEqual(audit["matched_commit_lines"], 2)
+        proof = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(proof["eligible_added_lines"], 3)
+        self.assertEqual(proof["verified_ai_added_lines"], 2)
+
+    def test_backfill_recovers_a_logged_move_before_the_first_git_snapshot(self):
+        archived = self.repo.parent / "archived checkout"
+        original = archived / "draft.py"
+        final = self.repo / "final.py"
+        base = self.git("rev-parse", "HEAD").strip()
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        before = ["method_a = load_users()", "method_b = load_orders()", "method_c = load_events()"]
+        after = [*before[:2], "method_c = load_by_hand()"]
+        final.write_bytes(("\n".join(after) + "\n").encode())
+        (self.repo / "copied.py").write_bytes(final.read_bytes())
+        self.git("add", "final.py", "copied.py")
+        self.commit("--no-verify", "-m", "Commit moved file and a manual copy")
+        export = Path(self.temp.name) / "open.json"
+        session = {
+            "info": {"id": "ses_moved", "directory": str(archived)},
+            "messages": [{"info": {"role": "assistant"}, "parts": [
+                {"type": "tool", "tool": "write", "callID": "create", "state": {
+                    "status": "completed", "time": {"end": stamp}, "metadata": {"exists": False},
+                    "input": {"filePath": str(original), "content": "\n".join(before) + "\n"},
+                }},
+                {"type": "tool", "tool": "apply_patch", "callID": "move", "state": {
+                    "status": "completed", "time": {"end": stamp},
+                    "metadata": {"files": [{"filePath": str(original), "movePath": str(archived / final.name),
+                                             "type": "move"}]},
+                }},
+            ]}],
+        }
+        export.write_text(json.dumps(session), encoding="utf-8")
+        args = ("ai-lines", "backfill", "--base", base, "--exports-only", "--opencode-export", export,
+                "--session-root", archived)
+        audit = json.loads(self.git(*args))
+        self.assertEqual(audit["matched_commit_lines"], 2)
+        proof = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(proof["eligible_added_lines"], 6)
+        self.assertEqual(proof["by_agent"], {"opencode": 2})
+
+        session["messages"][0]["parts"].pop()
+        export.write_text(json.dumps(session), encoding="utf-8")
+        evidence = self.repo.parent / "audited.json"
+        unmapped = json.loads(self.git(*args, "--out", evidence))
+        self.assertEqual(unmapped["matched_commit_lines"], 0)
+        mapped = json.loads(self.git(*args, "--out", evidence, "--rename", "draft.py", "final.py"))
+        self.assertEqual(mapped["matched_commit_lines"], 2)
+        self.assertEqual(mapped["declared_renames"], {"final.py": "draft.py"})
+        self.assertEqual(json.loads(evidence.read_text(encoding="utf-8"))["declared_renames"],
+                         mapped["declared_renames"])
 
     def test_both_agents_can_stamp_a_single_commit(self):
         self.git("ai-lines", "install", "--agent", "both")

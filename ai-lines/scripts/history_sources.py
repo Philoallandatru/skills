@@ -6,10 +6,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
+from difflib import unified_diff
+from itertools import count, groupby
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryFile
 
@@ -31,13 +35,21 @@ class Hunk:
 @dataclass(frozen=True)
 class Write:
     tool: str
-    completed_at: int
+    completed_at: float
     event_id: str
     hunk: Hunk
     session: str = ""
     directory: str = ""
     created: bool = False
     measured: bool = True
+    order: int = field(default=0, compare=False)
+
+
+@dataclass(frozen=True)
+class Move:
+    source: str
+    destination: str
+    completed_at: float
 
 
 @dataclass
@@ -47,6 +59,7 @@ class History:
     sessions: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     gaps: Counter[str] = field(default_factory=Counter)
     directories: dict[tuple[str, str], str] = field(default_factory=dict)
+    moves: set[Move] = field(default_factory=set)
 
 
 def code_lines(text: str) -> tuple[str, ...]:
@@ -91,13 +104,13 @@ def hunks(patch: str):
                        int(new_start), int(old_start), tuple(removed))
 
 
-def timestamp(value) -> int | None:
+def timestamp(value) -> float | None:
     if isinstance(value, (int, float)) and 0 < value < 10**15:
-        return int(value / 1000 if value > 10**11 else value)
+        return value / 1000 if value > 10**11 else float(value)
     if isinstance(value, str):
         try:
             dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return int(dt.timestamp()) if dt.tzinfo is not None else None
+            return dt.timestamp() if dt.tzinfo is not None else None
         except (ValueError, OverflowError, OSError):
             pass
     return None
@@ -162,11 +175,17 @@ def project_file(value, cwd, roots: tuple[str, ...] | None) -> str | None:
 
 
 def add_write(history, source, event_id, completed_at, path, patch="", new_file=None, *,
-              session="", directory=None, created=False):
+              session="", directory=None, created=False, order=0, snapshots=None):
     if completed_at is None or not path:
         history.gaps[f"{source}_unscoped_write"] += 1
         return
     parts = list(hunks(patch)) if isinstance(patch, str) else []
+    if snapshots is not None and all(isinstance(content, str) for content in snapshots):
+        before, after = map(code_lines, snapshots)
+        if not parts:
+            parts = list(hunks("\n".join(unified_diff(before, after, lineterm=""))))
+        if not parts and before == after:
+            return
     if not parts and isinstance(new_file, str):
         lines = code_lines(new_file)
         parts = [Hunk((), lines, tuple(range(len(lines))), 1, 0, ())]
@@ -180,9 +199,9 @@ def add_write(history, source, event_id, completed_at, path, patch="", new_file=
         history.by_path[path].add(Write(source, completed_at, event_id, Hunk((), (), (), 0, 0, ()),
                                         str(session), directory or "", created, measured=False))
     for part in parts:
-        if part.added or (history.inventory and (part.removed or created)):
-            write = (Write(source, completed_at, event_id, part, str(session), directory or "", created)
-                     if history.inventory else Write(source, completed_at, event_id, part))
+        if part.added or part.removed or (history.inventory and created):
+            write = Write(source, completed_at, event_id, part, str(session),
+                          (directory or "") if history.inventory else "", created, order=order)
             history.by_path[path].add(write)
 
 
@@ -206,12 +225,14 @@ def opencode_writes(data, roots, history, cwd_hint=None):
         history.gaps["opencode_outside_repo"] += 1
         return
     remember_session(history, "opencode", info["id"], cwd)
+    ordinals = count()
     for item in messages:
         item = mapping(item)
         message = mapping(item.get("info")) or item
         if message.get("role", message.get("type")) != "assistant":
             continue
         for raw in records(item.get("parts")) or records(message.get("content")):
+            order = next(ordinals)
             part = mapping(raw)
             tool = part.get("tool") or part.get("name")
             state = mapping(part.get("state"))
@@ -235,12 +256,18 @@ def opencode_writes(data, roots, history, cwd_hint=None):
                     history.gaps["opencode_missing_patch"] += 1
                 for raw_file in files:
                     file = mapping(raw_file)
-                    if file.get("type") == "delete" and not history.inventory:
-                        continue
-                    path = project_file(file.get("movePath") or file.get("filePath"), cwd, roots)
+                    source = project_file(file.get("filePath"), cwd, roots)
+                    destination = project_file(file.get("movePath"), cwd, roots)
+                    patch = file.get("patch") or file.get("diff")
+                    if source and destination and source != destination and completed is not None:
+                        history.moves.add(Move(source, destination, completed))
+                        if not patch and file.get("type") == "move":
+                            continue
+                    path = destination or source
                     add_write(history, "opencode", event_id, completed, path,
-                              file.get("patch") or file.get("diff"), session=info["id"], directory=cwd,
-                              created=file.get("type") in ("add", "create"))
+                              patch, session=info["id"], directory=cwd, order=order,
+                              created=file.get("type") in ("add", "create"),
+                              snapshots=(file.get("before"), file.get("after")))
                 continue
             filediff = mapping(meta.get("filediff"))
             path = project_file(
@@ -250,30 +277,34 @@ def opencode_writes(data, roots, history, cwd_hint=None):
             new_content = params.get("content") if tool == "write" and meta.get("exists") is False else None
             add_write(history, "opencode", event_id, completed, path,
                       filediff.get("patch") or meta.get("diff"), new_content,
-                      session=info["id"], directory=cwd,
+                      session=info["id"], directory=cwd, order=order,
+                      snapshots=(filediff.get("before"), filediff.get("after")),
                       created=tool == "write" and meta.get("exists") is False)
 
 
 def qwen_writes(file: Path, roots, history, cwd_hint=None):
     calls = {}
+    directories = {}
     valid = False
-    with file.open(encoding="utf-8-sig") as transcript:
-        for line in transcript:
+    with file.open("rb") as transcript:
+        for order, line in enumerate(transcript):
             if not line.strip():
                 continue
             try:
-                entry = mapping(json.loads(line))
-            except json.JSONDecodeError:
+                entry = mapping(json.loads(line.decode("utf-8-sig" if order == 0 else "utf-8")))
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 history.gaps["qwen_invalid_record"] += 1
                 continue
-            cwd = entry.get("cwd") or cwd_hint
             session = entry.get("sessionId")
             if not session:
                 continue
+            session = str(session)
+            cwd = entry.get("cwd") or directories.get(session) or cwd_hint
+            if cwd:
+                directories[session] = cwd
             valid = True
             if cwd and within(cwd, roots) is None:
                 continue
-            session = str(session)
             remember_session(history, "qwen", session, cwd)
             parts = records(mapping(entry.get("message")).get("parts"))
             if entry.get("type") == "assistant":
@@ -296,7 +327,7 @@ def qwen_writes(file: Path, roots, history, cwd_hint=None):
                     history.gaps["qwen_unpaired_write"] += 1
                 continue
             params = mapping(call.get("args")) or mapping(result.get("args"))
-            if not call_id or not params:
+            if not call_id:
                 history.gaps["qwen_unpaired_write"] += 1
                 continue
             stat = mapping(display.get("diffStat"))
@@ -305,11 +336,16 @@ def qwen_writes(file: Path, roots, history, cwd_hint=None):
                 continue
             if display.get("fileDiffTruncated"):
                 history.gaps["qwen_truncated_patch"] += 1
-                continue
             path = project_file(params.get("file_path") or display.get("filePath"), call_cwd or cwd, roots)
+            created = display.get("isNewFile") is True
+            old = display.get("originalContent")
+            new = display.get("newContent")
+            patch = display.get("fileDiff")
+            if display.get("fileDiffTruncated") and isinstance(new, str) and (isinstance(old, str) or created):
+                patch = None  # The complete snapshots also recover hunks omitted from the truncated patch.
             add_write(history, "qwen", call_id, timestamp(entry.get("timestamp")),
-                      path, display.get("fileDiff"), session=session, directory=call_cwd or cwd,
-                      created=display.get("isNewFile") is True)
+                      path, patch, new_file=new if created else None, session=session, directory=call_cwd or cwd,
+                      created=created, order=order, snapshots=(old, new))
     if not valid:
         history.gaps["qwen_unsupported_transcript"] += 1
 
@@ -419,12 +455,79 @@ def discover_qwen(directories, roots, cutoff, history, updated_after=None):
                 history.gaps["qwen_read_failed"] += 1
 
 
-def collect(repo, cwd, roots, cutoff, opencode_files, qwen_files, exports_only, *, updated_after=None) -> History:
+def qwen_files(roots):
+    for root in roots:
+        yield from root.expanduser().glob("projects/*/chats/**/*.jsonl")
+
+
+def opencode_database(cwd):
+    program = shutil.which("opencode")
+    if program:
+        path = (local_command(program, ["--pure", "db", "path"], cwd) or "").strip()
+        if path and Path(path).is_absolute():
+            return Path(path) if Path(path).is_file() else None
+    configured = os.environ.get("OPENCODE_DB")
+    if configured:
+        candidate = Path(configured).expanduser()
+        return candidate if candidate.is_absolute() and candidate.is_file() else None
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    candidate = data_home / "opencode" / "opencode.db"
+    return candidate if candidate.is_file() else None
+
+
+def read_opencode_db(database, history, roots=None):
+    # Read a SQLite snapshot without loading prompts, assistant text, or credentials.
+    uri = database.expanduser().resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        connection.execute("BEGIN")
+        for sid, directory in connection.execute("SELECT id, directory FROM session"):
+            if roots is None or within(directory, roots) is not None:
+                remember_session(history, "opencode", sid, directory)
+        rows = connection.execute("""
+            SELECT s.id, s.directory, m.data, p.id, p.data
+            FROM part AS p JOIN message AS m ON m.id = p.message_id
+            JOIN session AS s ON s.id = p.session_id
+            WHERE json_valid(p.data) AND json_valid(m.data)
+                AND json_extract(m.data, '$.role') = 'assistant'
+                AND json_extract(p.data, '$.type') = 'tool'
+                AND json_extract(p.data, '$.tool') IN ('write', 'edit', 'apply_patch', 'patch')
+            ORDER BY s.id, m.time_created, p.time_created, p.id
+        """)
+        for (sid, directory), parts in groupby(rows, key=lambda row: row[:2]):
+            if roots is not None and within(directory, roots) is None:
+                continue
+            messages = []
+            for _, _, message, part_id, raw in parts:
+                part = json.loads(raw)
+                part.setdefault("id", part_id)
+                messages.append({"info": json.loads(message), "parts": [part]})
+            opencode_writes({"info": {"id": sid, "directory": directory}, "messages": messages}, roots, history)
+
+
+def collect(repo, roots, cutoff, opencode_files, transcripts, exports_only, *, updated_after=None,
+            qwen_homes=(), opencode_databases=()) -> History:
     history = History()
-    if not exports_only and not opencode_files:
-        discover_opencode(repo, roots, cutoff, history, updated_after)
-    if not exports_only and not qwen_files:
-        directories = {repo.resolve(), cwd.resolve()}
+    database = opencode_database(repo) if not exports_only else None
+    databases = dict.fromkeys([*opencode_databases, *([database] if database else [])])
+    read_default_db = False
+    for file in databases:
+        try:
+            read_opencode_db(file, history, roots)
+            read_default_db |= file == database
+        except (sqlite3.Error, OSError, ValueError):
+            history.gaps["opencode_database_unreadable"] += 1
+    if not exports_only and not read_default_db:
+        discover_opencode(repo, roots, cutoff, history, updated_after, limit=None)
+
+    homes = list(qwen_homes)
+    for home in qwen_homes:
+        if not home.expanduser().is_dir():
+            history.gaps["qwen_home_unavailable"] += 1
+    if not exports_only:
+        homes.append(Path(os.environ.get("QWEN_HOME") or Path.home() / ".qwen"))
+    local_transcripts = list(qwen_files(dict.fromkeys(homes)))
+    if not exports_only and not local_transcripts:
+        directories = {repo.resolve()}
         directories.update(Path(root).resolve() for root in roots
                            if Path(root).is_absolute() and Path(root).is_dir())
         discover_qwen(sorted(directories), roots, cutoff, history, updated_after)
@@ -434,7 +537,7 @@ def collect(repo, cwd, roots, cutoff, opencode_files, qwen_files, exports_only, 
             opencode_writes(data, roots, history)
         except (OSError, ValueError):
             history.gaps["opencode_export_unreadable"] += 1
-    for file in qwen_files:
+    for file in dict.fromkeys([*transcripts, *local_transcripts]):
         try:
             qwen_writes(file, roots, history)
         except (OSError, UnicodeError):

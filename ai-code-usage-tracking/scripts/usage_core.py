@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,7 +21,7 @@ sys.path.insert(0, str(SHARED_SCRIPTS))
 
 from history_sources import collect
 from report_history import (
-    BLAME_HEADER, OID, ReportError, blob, changes, file_delta, get_roots,
+    BLAME_HEADER, OID, FileChange, ReportError, blob, changes, file_delta, get_roots,
     git, git_text, matched_positions, source_file, write_csv,
 )
 
@@ -196,14 +196,16 @@ def commit_receipt(repo, cwd, sha, settings, args, saved):
     author_matches = authored_email.casefold() in settings["emails"]
     for change, old, new, delta in new_code(repo, before, sha, settings["include"], settings["exclude"]):
         counts += len(delta.added)
-        writes = history.by_path.get(change.path, ())
-        if not author_matches or not writes:
+        if not author_matches:
+            continue
+        writes = [(path, write) for path in change.evidence_paths for write in history.by_path.get(path, ())]
+        if not writes:
             continue
         origins = blame_origins(repo, sha, change.path, delta.added)
-        for write in writes:
+        for path, write in writes:
             if write.completed_at > stamp or write.completed_at < stamp_limit:
                 continue
-            digest = write_digest(change.path, write)
+            digest = write_digest(path, write)
             for offset, number in matched_positions(write, old, new, delta):
                 origin = origins.get(number)
                 if origin and origin.commit == sha:
@@ -305,6 +307,21 @@ class EvidenceIndex:
         return {(digest, tool) for actor, digest, tool in candidates if employee is None or actor == employee}
 
 
+def match_source_positions(repo, change, target_lines, target_added, source_file):
+    source_blob, source_lines, source_added = source_file
+    if source_blob == change.new_blob:
+        return {number: number for number in target_added.keys() & source_added.keys()}
+    comparison = FileChange(change.path, source_blob, change.new_blob)
+    unchanged = file_delta(repo, comparison, source_lines, target_lines).unchanged
+    source_counts, target_counts = Counter(source_lines), Counter(target_lines)
+    return {
+        new: old for old, new in unchanged.items()
+        if old in source_added and new in target_added
+        and source_lines[old - 1] == target_lines[new - 1]
+        and source_counts[source_lines[old - 1]] == target_counts[target_lines[new - 1]] == 1
+    }
+
+
 def build_snapshot(repo, args, index, identity, *, ref, before, after, stamp, pr=None, source=None, preview=False):
     before, after = verified_commit(repo, before), verified_commit(repo, after)
     if preview:
@@ -322,24 +339,29 @@ def build_snapshot(repo, args, index, identity, *, ref, before, after, stamp, pr
     by_author = defaultdict(lambda: [0, 0])
     claims_by_author = defaultdict(list)
     source_changes = {}
+    source_paths = {}
     if source and source != after:
         source_base = git_text(repo, "merge-base", before, source)
         source_changes = {
-            change.path: (change.new_blob, delta.added)
-            for change, _, _, delta in new_code(repo, source_base, source, args.include, args.exclude)
+            change.path: (change.new_blob, lines, delta.added)
+            for change, _, lines, delta in new_code(repo, source_base, source, args.include, args.exclude)
+        }
+        source_paths = {
+            change.path: change.previous_path
+            for change in changes(repo, source, after, include_unchanged_renames=True)
+            if change.previous_path
         }
     all_lines = verified = 0
     by_tool = defaultdict(int)
-    for change, _, _, delta in new_code(repo, before, after, args.include, args.exclude):
+    for change, _, lines, delta in new_code(repo, before, after, args.include, args.exclude):
         target_origins = blame_origins(repo, after, change.path, delta.added)
         source_origins = {}
-        source_blob, source_additions = source_changes.get(change.path, (None, {}))
-        # Preserve original authorship through a server-side squash only
-        # where both snapshots have the exact same file and this one was a PR addition.
-        if source_blob == change.new_blob:
-            source_positions = delta.added.keys() & source_additions.keys()
+        source_path = source_paths.get(change.path, change.path)
+        if source_path in source_changes:
+            source_positions = match_source_positions(repo, change, lines, delta.added, source_changes[source_path])
             if source_positions:
-                source_origins = blame_origins(repo, source, change.path, source_positions)
+                origins = blame_origins(repo, source, source_path, set(source_positions.values()))
+                source_origins = {new: origins[old] for new, old in source_positions.items() if old in origins}
         for number in delta.added:
             target_origin = target_origins.get(number)
             original = source_origins.get(number) or target_origin

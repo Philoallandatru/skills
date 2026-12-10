@@ -191,7 +191,7 @@ def resolve_landing(repo, remote, pull, parents):
     return Landing(before, after, commits, pr_range(repo, before, head))
 
 
-def report_rows(repo, remote, repository, branch, tip, pulls, history, start, end):
+def report_rows(repo, remote, repository, branch, tip, pulls, history, start, end, *, evidence_files=()):
     parents = {}
     for line in value(repo, "rev-list", "--first-parent", "--parents", tip).splitlines():
         sha, *previous = line.split()
@@ -220,7 +220,7 @@ def report_rows(repo, remote, repository, branch, tip, pulls, history, start, en
             continue
         pull, landing = members[0]
         sources = tuple(dict.fromkeys(item.source for _, item in members))
-        result = snapshot(repo, "landed", before, after, (), sources=sources, history=history,
+        result = snapshot(repo, "landed", before, after, evidence_files, sources=sources, history=history,
                           intermediate=landing.commits)
         rows.append({
             **common, "level": "landing", "status": "ok",
@@ -270,7 +270,9 @@ def run(repo, args, input_path, atomic_write):
         branch = config["defaultBranchRef"]["name"]
     pulls = merged_pulls(repo, repository, branch, args.start, args.end)
     tip = fetch_target(repo, args.remote, branch)
-    rows = report_rows(repo, args.remote, repository, branch, tip, pulls, history, args.start, args.end)
+    evidence_files = tuple(map(input_path, args.evidence_file))
+    rows = report_rows(repo, args.remote, repository, branch, tip, pulls, history, args.start, args.end,
+                       evidence_files=evidence_files)
     atomic_write(path, write_csv(rows))
     total = rows[0]
     print(f"{path} | 有效新增 {total['eligible_added_lines']} | 已确认 AI {total['verified_ai_added_lines']}"

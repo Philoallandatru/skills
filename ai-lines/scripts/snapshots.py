@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 
 from evidence import AGENTS, project
-from git_lines import additions, blob_at, origins, revision, value
+from git_lines import additions, blob_at, origins, rename_sources, revision, value
 from receipts import parent_tree, parse_line_map, receipt
 from session_audit import audit_dir
 
@@ -16,11 +16,12 @@ def pr_range(repo, base, head):
 
 
 class Proofs:
-    def __init__(self, repo, evidence_files, *, local_audits=True):
+    def __init__(self, repo, evidence_files, *, local_audits=True, receipts=True):
         self.repo = repo
+        self.receipts = receipts
         self.directory = audit_dir(repo) if local_audits else None
         self.external = defaultdict(list)
-        for path in evidence_files:
+        for path in dict.fromkeys(evidence_files):
             data = json.loads(path.read_text(encoding="utf-8-sig"))
             if data.get("schema") != "ai-line-audit/v1":
                 raise ValueError(f"无法识别会话补审文件 {path}")
@@ -29,7 +30,7 @@ class Proofs:
 
     @lru_cache(maxsize=512)
     def for_commit(self, sha):
-        direct = receipt(self.repo, sha)
+        direct = receipt(self.repo, sha) if self.receipts else None
         audits = list(self.external.get(sha, []))
         if self.directory is not None:
             for saved in sorted((self.directory / sha).glob("*.json")):
@@ -59,18 +60,15 @@ class Proofs:
         return found, direct is not None or bool(found)
 
 
-def attribution(repo, head, change, proofs, *, commit_only=False):
-    if commit_only:
-        return {n: proofs.agents(head, change.path, n) for n in change.numbers}
-    return {n: proofs.agents(sha, path, number) for n, sha, path, number in origins(repo, head, change)}
+def line_origins(repo, head, change):
+    return {n: (sha, path, number) for n, sha, path, number in origins(repo, head, change)}
 
 
-def source_proof(repo, source_head, source_change, change, proofs):
-    if source_change is None:
-        return {}, set()
+def source_proof(source_change, change, locations, proofs):
     tagged = defaultdict(set)
     known = set()
-    for number, (agents, covered) in attribution(repo, source_head, source_change, proofs).items():
+    for number, location in locations.items():
+        agents, covered = proofs.agents(*location)
         if covered:
             known.add(number)
         for agent in agents:
@@ -83,9 +81,13 @@ def source_proof(repo, source_head, source_change, change, proofs):
 
 
 def snapshot(repo, mode, before, after, evidence_files, source=None, *, sources=(), history=None, intermediate=()):
-    proofs = Proofs(repo, tuple(evidence_files), local_audits=history is None)
+    if history is None:
+        proofs, audit_proofs = Proofs(repo, evidence_files), None
+    else:
+        proofs = Proofs(repo, (), local_audits=False)
+        audit_proofs = Proofs(repo, evidence_files, receipts=False)
     source_changes = [
-        (head, {change.path: change for change in additions(repo, base, head)})
+        (head, {change.path: change for change in additions(repo, base, head)}, rename_sources(repo, head, after))
         for base, head in ((source,) if source else sources)
     ]
     counts = Counter()
@@ -95,17 +97,25 @@ def snapshot(repo, mode, before, after, evidence_files, source=None, *, sources=
     earlier_history = {sha: history[sha] for sha in intermediate if history and sha in history}
     for change in additions(repo, before, after):
         total += len(change.numbers)
-        locations = {} if mode == "commit" else {
-            n: (sha, path, original) for n, sha, path, original in origins(repo, after, change)
-        }
-        native = (attribution(repo, after, change, proofs, commit_only=True) if mode == "commit" else
-                  {n: proofs.agents(*location) for n, location in locations.items()})
+        locations = ({n: (after, change.path, n) for n in change.numbers} if mode == "commit"
+                     else line_origins(repo, after, change))
+        native = {n: proofs.agents(*location) for n, location in locations.items()}
         pr_agents, pr_known = defaultdict(set), set()
-        for head, changes in source_changes:
-            projected, known = source_proof(repo, head, changes.get(change.path), change, proofs)
+        pr_audits = defaultdict(set)
+        for head, changes, renames in source_changes:
+            source_path = renames.get(change.path, change.path)
+            source_change = changes.get(source_path)
+            if source_change is None:
+                continue
+            source_locations = line_origins(repo, head, source_change)
+            projected, known = source_proof(source_change, change, source_locations, proofs)
             for number, tags in projected.items():
                 pr_agents[number].update(tags)
             pr_known.update(known)
+            if audit_proofs is not None:
+                projected_audit, _ = source_proof(source_change, change, source_locations, audit_proofs)
+                for number, tags in projected_audit.items():
+                    pr_audits[number].update(tags)
         for number in change.numbers:
             agents, known = native.get(number, (set(), False))
             agents = agents or pr_agents.get(number)
@@ -113,7 +123,11 @@ def snapshot(repo, mode, before, after, evidence_files, source=None, *, sources=
             if earlier_history and number in locations:
                 sha, path, original = locations[number]
                 history_agents = history_agents | earlier_history.get(sha, {}).get((path, original), set())
-            if history is not None:
+            if audit_proofs is not None:
+                history_agents = history_agents | pr_audits.get(number, set())
+                if number in locations:
+                    local_agents, _ = audit_proofs.agents(*locations[number])
+                    history_agents |= local_agents
                 evidence_counts["git_ai_added_lines"] += bool(agents)
                 evidence_counts["history_ai_added_lines"] += bool(history_agents)
                 evidence_counts["overlap_ai_added_lines"] += bool(agents and history_agents)

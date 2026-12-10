@@ -48,6 +48,11 @@ class FileChange:
     path: str
     old_blob: str
     new_blob: str
+    previous_path: str | None = None
+
+    @property
+    def evidence_paths(self):
+        return (self.path, self.previous_path) if self.previous_path else (self.path,)
 
 
 @dataclass
@@ -127,7 +132,7 @@ def integration_units(repo: Path, target: str, start: int, end: int):
             yield commit, parent_list.split(), author.casefold(), int(when)
 
 
-def changes(repo: Path, base: str, commit: str):
+def changes(repo: Path, base: str, commit: str, *, include_unchanged_renames=False):
     result = git(repo, "diff", "--raw", "-z", "--no-abbrev", "--find-renames",
                  "--ignore-submodules=all", base, commit, "--")
     fields = iter(result.split(b"\0"))
@@ -136,10 +141,11 @@ def changes(repo: Path, base: str, commit: str):
             break
         old_mode, new_mode, old_sha, new_sha, status = raw[1:].decode("ascii").split()
         path = os.fsdecode(next(fields))
+        previous_path = path if status.startswith("R") and old_mode in ("100644", "100755") else None
         if status.startswith(("R", "C")):
             path = os.fsdecode(next(fields))
-        if new_mode in ("100644", "100755") and old_sha != new_sha:
-            yield FileChange(path, old_sha, new_sha)
+        if new_mode in ("100644", "100755") and (old_sha != new_sha or (include_unchanged_renames and previous_path)):
+            yield FileChange(path, old_sha, new_sha, previous_path)
 
 
 def blob(repo: Path, sha: str) -> tuple[str, ...] | None:
@@ -271,13 +277,14 @@ def count_history(repo, target, start, end, emails, history, include, exclude):
                 continue
             eligible += len(owned)
             has_personal_lines = True
-            for write in history.by_path.get(change.path, ()):
-                if write.completed_at > integrated_at:
-                    continue
-                for offset, number in matched_positions(write, before, after, delta):
-                    if number in owned and write.completed_at <= owned[number][1]:
-                        landed = LandedLine(commit, change.path, number, owned[number][0])
-                        occurrences[(change.path, write, offset)].add(landed)
+            for path in change.evidence_paths:
+                for write in history.by_path.get(path, ()):
+                    if write.completed_at > integrated_at:
+                        continue
+                    for offset, number in matched_positions(write, before, after, delta):
+                        if number in owned and write.completed_at <= owned[number][1]:
+                            landed = LandedLine(commit, change.path, number, owned[number][0])
+                            occurrences[(path, write, offset)].add(landed)
         integration_count += int(has_personal_lines)
     matches = defaultdict(set)
     for (_, write, _), landed in occurrences.items():
