@@ -1,9 +1,17 @@
 ---
 name: ai-lines
-description: 用同一入口初始化 Qwen Code/OpenCode 采集、提交、推送和创建或更新 GitHub PR，自动写入已确认的 AI 行数。也支持旧 PR 补审和实际入库复算。
+description: 盘点本机 Qwen Code/OpenCode 会话中的未提交写入，配置 Git 采集，提交并标注 GitHub PR，补审历史和复算实际入库，按仓库归档提交与团队报表。
 ---
 
 # AI 代码行数归因
+
+## 场景入口
+
+- 本机历史与尚未提交的写入用 `ai-lines inventory --all` 或 `inventory --repo <工作副本>`。查看 JSON 清单中的网页报表、文件明细和证据缺口。
+- 同时查看某远端的提交量和 PR 实际入库量，用 `ai-lines report --repo <工作副本> --from <日期> --to <日期> --out-root <固定根目录>`。只统计提交时加 `--commits-only`。
+- 各场景的执行顺序、权限和状态处理见[使用手册](references/guide.md)。口径和团队试点见[技术提案](references/proposal.md)。
+
+盘点和归档命令在 stdout 返回 JSON，产物放在 Git 远端命名的项目目录。状态为 `partial` 时也可读取已生成的清单和明细。
 
 ## 统一命令
 
@@ -23,6 +31,7 @@ ai-lines pr
 | 单个提交 | 第一父提交到该提交 | `git ai-lines show-commit --commit <SHA>` |
 | PR 当前版本 | PR 共同祖先到源分支头 | `git ai-lines pr --base <目标引用> --head <源 SHA>` |
 | 主干实际入库 | 目标分支本次合入前后的 SHA | `git ai-lines landed --before <合入前 SHA> --after <合入后 SHA>` |
+| 团队周期报表 | 日期范围内目标分支的 GitHub 已合入 PR | `ai-lines team-report --from <起始日期> --to <结束日期>` |
 
 ## 在开发者的工作副本启用
 
@@ -67,6 +76,16 @@ git ai-lines landed --before <实际合入前SHA> --after <实际合入后SHA> \
 ```
 
 合入报告仅以目标分支这次实际新增为准。对 squash/rebase 后的行，脚本在给出原 PR 源快照时匹配仍保留的相对路径和行内容。无法唯一对应的行保留为来源未确认。使用同一正文文件时，`landed` 更新「实际入库」区块，PR 当前版本区块还可用于追溯过程。团队月报按合入事件去重，分别累加实际新增总行数与已确认 AI 行数后相除。
+
+## GitHub 团队报表
+
+在一个非浅克隆的工作副本，用已登录的 GitHub CLI 运行。日期按北京时间、含首尾两天。默认统计 `origin` 的 GitHub 默认分支，可用 `--remote` 和 `--branch` 指定。自动查找已合入 PR 并获取相关 Git 对象。
+
+```sh
+ai-lines team-report --from 2026-12-01 --to 2026-12-10 --history-csv ./history --out ./team-report.csv
+```
+
+可重复传入 `--history-csv`，支持逐行 CSV 或递归包含 `local-evidence.csv` 的目录。逐行 CSV 至少需有 `integration_sha`、`file`、`line`、`tool`，来自同一仓库目标分支的历史报告。只有汇总数字的 `report.csv` 无法用于去重。命令按实际入库快照、文件和行号合并 Git 凭证和 CSV，每行计一次。报表包含汇总、每次入库和重叠行数。无法验证的 PR 单列，报表标为 `partial`，命令退出码为 2。该命令的范围是经 GitHub PR 合入的代码。
 
 ## 从旧会话补审
 

@@ -16,9 +16,9 @@ def pr_range(repo, base, head):
 
 
 class Proofs:
-    def __init__(self, repo, evidence_files):
+    def __init__(self, repo, evidence_files, *, local_audits=True):
         self.repo = repo
-        self.directory = audit_dir(repo)
+        self.directory = audit_dir(repo) if local_audits else None
         self.external = defaultdict(list)
         for path in evidence_files:
             data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -31,8 +31,9 @@ class Proofs:
     def for_commit(self, sha):
         direct = receipt(self.repo, sha)
         audits = list(self.external.get(sha, []))
-        for saved in sorted((self.directory / sha).glob("*.json")):
-            audits.append(json.loads(saved.read_text(encoding="utf-8-sig")))
+        if self.directory is not None:
+            for saved in sorted((self.directory / sha).glob("*.json")):
+                audits.append(json.loads(saved.read_text(encoding="utf-8-sig")))
         claims = [] if direct is None else [direct]
         # A live receipt takes precedence on the specific lines it corroborates.
         if audits:
@@ -81,33 +82,58 @@ def source_proof(repo, source_head, source_change, change, proofs):
     return projected, project(source_change.tokens, change.tokens, known)
 
 
-def snapshot(repo, mode, before, after, evidence_files, source=None):
-    proofs = Proofs(repo, tuple(evidence_files))
-    source_head = None
-    source_changes = {}
-    if source:
-        source_base, source_head = source
-        source_changes = {change.path: change for change in additions(repo, source_base, source_head)}
+def snapshot(repo, mode, before, after, evidence_files, source=None, *, sources=(), history=None, intermediate=()):
+    proofs = Proofs(repo, tuple(evidence_files), local_audits=history is None)
+    source_changes = [
+        (head, {change.path: change for change in additions(repo, base, head)})
+        for base, head in ((source,) if source else sources)
+    ]
     counts = Counter()
+    evidence_counts = Counter()
     total = missing = 0
+    final_history = history.get(after, {}) if history else {}
+    earlier_history = {sha: history[sha] for sha in intermediate if history and sha in history}
     for change in additions(repo, before, after):
         total += len(change.numbers)
-        native = attribution(repo, after, change, proofs, commit_only=mode == "commit")
-        pr_agents, pr_known = source_proof(repo, source_head, source_changes.get(change.path), change, proofs)
+        locations = {} if mode == "commit" else {
+            n: (sha, path, original) for n, sha, path, original in origins(repo, after, change)
+        }
+        native = (attribution(repo, after, change, proofs, commit_only=True) if mode == "commit" else
+                  {n: proofs.agents(*location) for n, location in locations.items()})
+        pr_agents, pr_known = defaultdict(set), set()
+        for head, changes in source_changes:
+            projected, known = source_proof(repo, head, changes.get(change.path), change, proofs)
+            for number, tags in projected.items():
+                pr_agents[number].update(tags)
+            pr_known.update(known)
         for number in change.numbers:
             agents, known = native.get(number, (set(), False))
             agents = agents or pr_agents.get(number)
+            history_agents = final_history.get((change.path, number), set())
+            if earlier_history and number in locations:
+                sha, path, original = locations[number]
+                history_agents = history_agents | earlier_history.get(sha, {}).get((path, original), set())
+            if history is not None:
+                evidence_counts["git_ai_added_lines"] += bool(agents)
+                evidence_counts["history_ai_added_lines"] += bool(history_agents)
+                evidence_counts["overlap_ai_added_lines"] += bool(agents and history_agents)
+            agents = agents or history_agents
             if agents:
                 counts[next(iter(agents)) if len(agents) == 1 else "multiple"] += 1
             elif not known and number not in pr_known:
                 missing += 1
     confirmed = sum(counts.values())
-    return {
+    report = {
         "kind": mode, "before": before, "after": after, "source": source,
         "eligible_added_lines": total, "verified_ai_added_lines": confirmed,
         "unknown_source_added_lines": total - confirmed, "missing_receipt_added_lines": missing,
         "by_agent": dict(sorted(counts.items())),
     }
+    if history is not None:
+        report.update({field: evidence_counts[field] for field in (
+            "git_ai_added_lines", "history_ai_added_lines", "overlap_ai_added_lines",
+        )})
+    return report
 
 
 def markdown(report):
