@@ -1,4 +1,4 @@
 interface:
-  display_name: "AI 研发效能报表"
-  short_description: "汇总 OpenCode 与千问用量、合入贡献、验收产出、工时和成本收益"
-  default_prompt: "用 $ai-impact 生成本月 AI 研发效能报告，标明数据范围、已核实产出和待补数据。"
+  display_name: "AI 工作效能报表"
+  short_description: "按文档、分析、页面、工具和代码场景核算验收产出、工时、质量与成本"
+  default_prompt: "用 $ai-impact 按场景生成本月工作效能报告，标明已核实产出、基准来源和待补数据。"
