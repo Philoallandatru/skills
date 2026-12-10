@@ -637,6 +637,104 @@ await hooks["tool.execute.after"](event, {metadata: {}});
         transcript.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
         return transcript
 
+    def historical_commit(self, path, lines):
+        path.write_bytes(("\n".join(lines) + "\n").encode())
+        self.git("add", path.name)
+        self.commit("--no-verify", "-m", "Historical change")
+        return self.git("rev-parse", "HEAD").strip()
+
+    def test_backfill_blocks_reuse_after_deletion_and_supersedes_stale_local_evidence(self):
+        def at(day):
+            stamp = f"2026-{day}T12:00:00+08:00"
+            self.command_env.update(GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+
+        path = self.repo / "flags.py"
+        original = ["enabled = True", "use_cache = True"]
+        at("08-03")
+        self.historical_commit(path, original)
+        at("08-04")
+        self.git("rm", path.name)
+        self.commit("--no-verify", "-m", "Remove earlier AI file")
+        base = self.git("rev-parse", "HEAD").strip()
+        at("10-10")
+        unrelated = self.repo / "other.py"
+        unrelated.write_bytes(b"separate = accepted()\n")
+        self.git("add", unrelated.name)
+        latest = self.historical_commit(path, [*original, "fresh = build_settings()"])
+        patch = "@@ -0,0 +1,2 @@\n+enabled = True\n+use_cache = True"
+        transcript = self.qwen_history(path, [("2026-08-02T12:00:00+08:00", {
+            "fileDiff": patch,
+        })])
+        saved = self.repo / ".git" / "ai-lines" / "audit" / latest / "prior-audit.json"
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({
+            "snapshot": [self.git("rev-parse", rev).strip() for rev in ("HEAD^1^{tree}", "HEAD^{tree}")],
+            "lines": {name: [self.git("rev-parse", f"HEAD:{name}").strip(), {tool: line_range}]
+                      for name, tool, line_range in ((path.name, "qwen", "1-3"), (unrelated.name, "opencode", "1"))},
+        }), encoding="utf-8")
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", transcript))
+        self.assertEqual(audit["matched_commit_lines"], 0)
+        self.assertEqual(audit["stale_write_hunks"], 1)
+        proof = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(proof["by_agent"], {"opencode": 1, "qwen": 1})
+        self.assertEqual(proof["unknown_source_added_lines"], 2)
+        new_transcript = self.qwen_history(path, [("2026-10-09T12:00:00+08:00", {
+            "fileDiff": patch,
+        })])
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", new_transcript))
+        self.assertEqual(audit["matched_commit_lines"], 2)
+        proof = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(proof["by_agent"], {"opencode": 1, "qwen": 3})
+
+    def test_backfill_recovers_one_ai_write_staged_across_two_commits(self):
+        path = self.repo / "reports.py"
+        base = self.git("rev-parse", "HEAD").strip()
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        rows = [f"report_section_{i} = verified_data({i})" for i in range(1, 5)]
+        transcript = self.qwen_history(path, [(stamp, {"fileDiff": "\n".join(
+            difflib.unified_diff([], rows, lineterm=""))})])
+        first = self.historical_commit(path, rows[:2])
+        self.historical_commit(path, rows)
+        args = ("ai-lines", "backfill", "--exports-only", "--qwen-transcript", transcript)
+        whole = json.loads(self.git(*args, "--base", base))
+        self.assertEqual(whole["matched_commit_lines"], 4)
+        later_only = json.loads(self.git(*args, "--base", first))
+        self.assertEqual(later_only["matched_commit_lines"], 2)
+        proof = json.loads(self.git("ai-lines", "show-commit", "--json"))
+        self.assertEqual(proof["verified_ai_added_lines"], 2)
+
+    def test_backfill_recovers_surviving_rows_between_human_edits(self):
+        path = self.repo / "options.py"
+        base = self.historical_commit(path, ["header = open_config()", "style = choose_default()", "footer = finish()"])
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        original = ["header = open_config()", "style = choose_custom()", "footer = finish()"]
+        generated = [*original[:2], *[f"option_{i} = verify_option({i})" for i in range(1, 6)], original[-1]]
+        transcript = self.qwen_history(path, [(stamp, {"fileDiff": "\n".join(
+            difflib.unified_diff(original, generated, lineterm=""))})])
+        generated[4] = "option_3 = configure_by_hand()"
+        self.historical_commit(path, generated)
+        audit = json.loads(self.git("ai-lines", "backfill", "--base", base, "--exports-only",
+                                    "--qwen-transcript", transcript))
+        self.assertEqual((audit["matched_commit_lines"], audit["unmatched_commit_lines"]), (4, 2))
+
+    def test_backfill_counts_reordered_lines_once_and_leaves_ambiguous_copies_unknown(self):
+        path = self.repo / "checks.py"
+        base = self.git("rev-parse", "HEAD").strip()
+        stamp = int(self.git("show", "-s", "--format=%ct").strip())
+        rows = [f"check_{i} = register({i})" for i in range(1, 5)]
+        transcript = self.qwen_history(path, [(stamp, {"fileDiff": "\n".join(
+            difflib.unified_diff([], rows, lineterm=""))})])
+        args = ("ai-lines", "backfill", "--base", base, "--exports-only", "--qwen-transcript", transcript)
+        self.historical_commit(path, rows[2:] + rows[:2])
+        audit = json.loads(self.git(*args))
+        self.assertEqual(audit["matched_commit_lines"], 4)
+        self.git("switch", "-c", "with-a-copy", base)
+        self.historical_commit(path, [*rows[2:], *rows[:2], rows[0]])
+        audit = json.loads(self.git(*args))
+        self.assertEqual((audit["matched_commit_lines"], audit["unmatched_commit_lines"]), (3, 2))
+
     def test_backfill_recovers_survivors_of_a_partially_rewritten_hunk(self):
         path = self.repo / "settings.py"
         before = ["header = read_settings()", "footer = close_settings()"]

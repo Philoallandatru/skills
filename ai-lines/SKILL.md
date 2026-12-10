@@ -98,9 +98,11 @@ git ai-lines pr --base <原PR目标SHA> --head <原PR源SHA> --body-file pr-body
 
 用 `--qwen-home`、`--qwen-transcript`、`--opencode-db` 或 `--opencode-export` 增加会话来源。加上 `--exports-only` 时只读取显式提供的来源。OpenCode 1.x 用 `opencode export <session-id>`，支持分组命令的新版本用 `opencode session export <session-id>`。用 UTF-8 保存原始 JSON。
 
-`backfill` 会按工具记录重放同一文件的连续编辑，再把仍能对应的行标到实际提交。Git 或工具记录能证明重命名时，脚本也查找旧路径。如果审计员另行核实了旧名和新名，可以传 `--rename <旧相对路径> <新相对路径>`。报告会记录该映射，两份文件都存在时按独立文件处理。
+`backfill` 会按工具记录重放同一文件的连续编辑。一次写入分批提交、夹杂人工编辑或代码块调换顺序时，脚本按 Git 差异确认仍可对应的行。Git 或工具记录能证明重命名时，脚本也查找旧路径。如果审计员另行核实了旧名和新名，可以传 `--rename <旧相对路径> <新相对路径>`。报告会记录该映射，两份文件都存在时按独立文件处理。
 
 默认把补审证据写入本仓库 Git 公共目录。跨工作副本可增加 `backfill --out evidence.json`，再给报表命令传 `--evidence-file evidence.json`。证据绑定原始 Git 快照，保存工具、文件路径、blob、行号范围及显式提供的重命名，旧 commit 本身无需改写。`unmatched_commit_lines` 是这次补审没有确认的新增源码行，`unmatched_write_hunks` 是有候选写入但整块都没有匹配到提交的补丁数，`gaps` 记录会话读取或证据格式的问题。缺少有效写入记录、文本已被改写、重复位置无法消除歧义时，相关行保留为来源未确认。原始会话留在本机。
+
+删除文件再以同名创建时，删除前的会话写入会从该路径的新归因中排除，`stale_write_hunks` 显示排除的补丁数。旧版已补审过的区间可用原会话重跑。报表会按本次核对结果撤销过期写入对应的旧归因行。团队使用导出的证据时，重跑 `backfill --out evidence.json` 重新生成文件。
 
 ## 统计口径
 

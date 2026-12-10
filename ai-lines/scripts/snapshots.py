@@ -7,7 +7,7 @@ from functools import lru_cache
 from evidence import AGENTS, project
 from git_lines import additions, blob_at, origins, rename_sources, revision, value
 from receipts import parent_tree, parse_line_map, receipt
-from session_audit import audit_dir
+from session_audit import AUDIT_REVISION, audit_dir
 
 
 def pr_range(repo, base, head):
@@ -35,25 +35,34 @@ class Proofs:
         if self.directory is not None:
             for saved in sorted((self.directory / sha).glob("*.json")):
                 audits.append(json.loads(saved.read_text(encoding="utf-8-sig")))
-        claims = [] if direct is None else [direct]
+        claims = [] if direct is None else [(direct, False)]
+        excluded = defaultdict(list)
         # A live receipt takes precedence on the specific lines it corroborates.
         if audits:
             snapshot = [parent_tree(self.repo, sha), value(self.repo, "rev-parse", sha + "^{tree}")]
             for candidate in audits:
-                if candidate.get("snapshot") == snapshot:
-                    claims.append(parse_line_map(candidate["lines"]))
-        return direct, claims
+                if candidate.get("snapshot") != snapshot:
+                    continue
+                legacy = candidate.get("audit_revision") != AUDIT_REVISION
+                claims.append((parse_line_map(candidate["lines"]), legacy))
+                if not legacy:
+                    for path, (blob, agents) in parse_line_map(candidate.get("legacy_exclusions", {})).items():
+                        if blob_at(self.repo, sha, path) == blob:
+                            for agent, numbers in agents.items():
+                                excluded[path, agent].extend(numbers)
+        return direct, claims, excluded
 
     def agents(self, sha, path, number):
-        direct, claims = self.for_commit(sha)
+        direct, claims, excluded = self.for_commit(sha)
         found = set()
-        for item in claims:
+        for item, legacy in claims:
             if path not in item:
                 continue
             blob, by_agent = item[path]
             if blob_at(self.repo, sha, path) != blob:
                 continue
-            matched = {agent for agent, ranges in by_agent.items() if any(a <= number <= b for a, b in ranges)}
+            matched = {agent for agent, ranges in by_agent.items() if any(a <= number <= b for a, b in ranges)
+                       and (not legacy or not any(a <= number <= b for a, b in excluded.get((path, agent), ())))}
             if item is direct and matched:
                 return matched, True
             found.update(matched)
