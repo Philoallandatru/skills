@@ -24,6 +24,37 @@ def check(actual, expected):
         raise RuntimeError(f"复核失败，核算值 {actual!r}，预期值 {expected!r}")
 
 
+def verify_scenarios(root):
+    form = "accepted_date,project,task_id,scenario,complexity,tool,baseline_hours,actual_hours,ai_cost\n"
+    (root / "mixed.csv").write_text(
+        form + "2026-11-01,P,A,ppt,标准,both,,8,60\n"
+               "2026-11-02,P,B,日志分析,复杂,qwen,2,3,40\n"
+               "2026-11-03,P,C,文档撰写,标准,none,,4,\n", encoding="utf-8")
+    prior = [f"2026-10-01,P,T{i},PPT 制作,标准,none,,{hours},\n"
+             for i, hours in enumerate((8, 9, 10, 11, 25))]
+    prior.extend(["2026-10-01,P,D,ppt,复杂,none,,1,\n",
+                  "2026-10-01,X,E,ppt,标准,none,,1,\n",
+                  "2026-11-05,P,F,ppt,标准,none,,1,\n",
+                  "2026-10-01,P,G,ppt,标准,qwen,,1,\n"])
+    (root / "prior.csv").write_text(form + "".join(prior), encoding="utf-8")
+    (root / "runs.csv").write_text(
+        "date,project,tool_id,successful_runs,manual_minutes,assisted_minutes,maintenance_hours,running_cost\n"
+        "2026-11-14,P,tool1,120,6,2,2,100\n", encoding="utf-8")
+    opts = ("--tasks", "mixed.csv", "--baseline-tasks", "prior.csv", "--rate", "150")
+    results = run(root, *opts, "--reuse", "runs.csv")
+    check(results["工时估算"]["基准人工工时 (h)"], 12)
+    check(results["工时估算"]["工时降幅 (%)"], 8.33)
+    check(results["成本收益"]["等效净收益 (元)"], 50)
+    check(results["工具运行期复用"]["运行净节约人时"], 6)
+    check(results["工具运行期复用"]["运行等效净收益 (元)"], 800)
+    check("每百人时验收量 (项)" in results["验收产出"], False)
+    check(run(root, *opts, "--scenario", "log")["工时估算"]["估算节约 (h)"], -1)
+    short = run(root, *opts, "--min-samples", "6")
+    check(short["工时估算"]["工时配对任务数"], 1)
+    check("等效 ROI (%)" in short["成本收益"], False)
+    print("通过 · 同类历史中位数、负节约、跨组加权、工具复用单列、样本不足时暂停整体收益。")
+
+
 def verify(root):
     skill = Path(__file__).resolve().parents[1]
     shutil.copytree(skill, root / "ai-impact", ignore=shutil.ignore_patterns("__pycache__", ".git"))
@@ -59,6 +90,7 @@ def verify(root):
     check(tasks["交付质量"]["缺陷任务率 (%)"], 4)
     check(tasks["交付质量"]["返工任务率 (%)"], 10)
     print("通过 · 60 项合成记录，按任务去重计入多工具使用，缺陷率以 50 项有观察记录的任务为分母。")
+    verify_scenarios(root)
 
 
 if __name__ == "__main__":

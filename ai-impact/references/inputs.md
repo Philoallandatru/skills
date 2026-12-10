@@ -35,6 +35,8 @@
 
 ## 验收表
 
+处理文档、PPT、Confluence、Jira、日志等多种工作时，用 `template --layout scenarios` 创建扩展表，按[分场景指南](scenarios.md)核对单位、历史基准和工具复用。多种场景或难度并存时，单位效率与单位成本分别展示，汇总保留验收记录数和可加总的工时、金额。
+
 用 `template --out tasks.csv` 创建 UTF-8 CSV。最少四列为 `accepted_date,project,task_id,tool`。其余列可以省略或留空。实际人时齐全时，验收效率使用所选全部验收任务，未限定工具时包含纯人工任务。每项 AI 投入和节省估算只使用 AI 参与的任务。下面仅为格式演示。
 
 ```csv

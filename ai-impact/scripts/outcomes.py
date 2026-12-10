@@ -120,8 +120,10 @@ def accepted_tasks(args, notes):
             raise ValueError(f"任务表第 {number} 行工具应为 opencode、qwen、both 或 none。")
         if args.tool != "all" and tool != args.tool:
             continue
-        for name in ("baseline_hours", "actual_hours"):
-            row[name] = amount(row[name]) if row[name] else None
+        for name in ("baseline_hours", "actual_hours", "ai_cost"):
+            row[name] = amount(row[name]) if row.get(name) else None
+        if tool == "none" and row["ai_cost"]:
+            raise ValueError(f"任务表第 {number} 行纯人工任务含 AI 费用，请核对。")
         for name in ("reworked", "defect"):
             if row[name] not in ("", "0", "1"):
                 raise ValueError(f"任务表第 {number} 行 {name} 仅允许 0、1 或空白。")
@@ -174,6 +176,18 @@ def quality(tasks):
     return result
 
 
+def task_cost(ai, supplied, notes):
+    costs = [row["ai_cost"] for row in ai if row["ai_cost"] is not None]
+    if not costs:
+        return supplied
+    if supplied is not None:
+        raise ValueError("已填写逐项 ai_cost，请移除 --cost，避免同一费用记两次。")
+    if len(costs) < len(ai):
+        notes.append(f"AI 费用仅覆盖 {len(costs)}/{len(ai)} 项，缺失费用不按零计算。")
+        return None
+    return sum(costs)
+
+
 def benefits(tasks, args, notes, show_roi):
     ai = [row for row in tasks if row["tool"] != "none"]
     matched = [row for row in ai if row["baseline_hours"] is not None and row["actual_hours"] is not None]
@@ -207,22 +221,25 @@ def benefits(tasks, args, notes, show_roi):
         money["综合时薪 (元/h)"] = args.rate
         if complete:
             money["释放人力价值 (元)"] = saved * args.rate
-    if args.cost is not None:
-        money["AI 投入 (元)"] = args.cost
+    cost = task_cost(ai, args.cost, notes)
+    if cost is not None:
+        money["AI 投入 (元)"] = cost
         if ai_count:
             money["AI 验收任务数"] = ai_count
-            money["每项验收的 AI 投入 (元)"] = args.cost / ai_count
+            money["每项验收的 AI 投入 (元)"] = cost / ai_count
             if actual_total is not None and args.rate is not None:
-                money["每项 AI 验收成本 (元)"] = (actual_total * args.rate + args.cost) / ai_count
+                money["每项 AI 验收成本 (元)"] = (actual_total * args.rate + cost) / ai_count
         if args.cash_saved is not None:
             money["已确认现金节省 (元)"] = args.cash_saved
-            money["现金净节省 (元)"] = args.cash_saved - args.cost
-    if args.cost is None or args.rate is None or not complete:
-        notes.append("等效 ROI 待补完整工时、综合时薪（--rate）和同范围 AI 总投入（--cost）。")
+            money["现金净节省 (元)"] = args.cash_saved - cost
+    elif args.cash_saved is not None:
+        raise ValueError("--cash-saved 需要同口径的 --cost 或完整的逐项 ai_cost。")
+    if cost is None or args.rate is None or not complete:
+        notes.append("等效 ROI 需要完整的配对工时、综合时薪和同范围 AI 投入。")
     else:
-        net = saved * args.rate - args.cost
-        money.update({"等效净收益 (元)": net, "等效 ROI (%)": percent(net, args.cost)})
-        if not args.cost:
+        net = saved * args.rate - cost
+        money.update({"等效净收益 (元)": net, "等效 ROI (%)": percent(net, cost)})
+        if not cost:
             notes.append("AI 投入为零，ROI 无定义。")
     if "释放人力价值 (元)" in money or args.cash_saved is not None:
         notes.append("人力价值按工时折算，现金节省按已确认的实际支出减少额另计。")
