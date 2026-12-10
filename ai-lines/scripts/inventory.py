@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 from collections import defaultdict
-from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
-from itertools import groupby
 from pathlib import Path, PureWindowsPath
 
 from git_lines import value
-from history_sources import (History, discover_opencode, local_command, opencode_writes,
-                             paths, qwen_writes, remember_session)
+from history_sources import (History, discover_opencode, opencode_database, opencode_writes,
+                             paths, qwen_files, qwen_writes, read_opencode_db)
 from report_store import csv_bytes, git_identity, json_bytes, root_path, run_directory, window
 from source_scope import is_source
 from team_report import SHANGHAI
@@ -26,45 +23,12 @@ FILE_FIELDS = ("file", "is_source", "confirmed_created", "write_events", "unmeas
                "added_lines", "removed_lines", "tools")
 
 
-def qwen_files(roots):
-    for root in roots:
-        yield from root.expanduser().glob("projects/*/chats/**/*.jsonl")
-
-
-def read_opencode_db(database, history):
-    # Read a SQLite snapshot without loading prompts, assistant text, or credentials.
-    uri = database.expanduser().resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-        connection.execute("BEGIN")
-        for sid, directory in connection.execute("SELECT id, directory FROM session"):
-            remember_session(history, "opencode", sid, directory)
-        rows = connection.execute("""
-            SELECT s.id, s.directory, m.data, p.id, p.data
-            FROM part AS p JOIN message AS m ON m.id = p.message_id
-            JOIN session AS s ON s.id = p.session_id
-            WHERE json_valid(p.data) AND json_valid(m.data)
-                AND json_extract(m.data, '$.role') = 'assistant'
-                AND json_extract(p.data, '$.type') = 'tool'
-                AND json_extract(p.data, '$.tool') IN ('write', 'edit', 'apply_patch', 'patch')
-            ORDER BY s.id, m.time_created, p.time_created, p.id
-        """)
-        for (sid, directory), parts in groupby(rows, key=lambda row: row[:2]):
-            messages = []
-            for _, _, message, part_id, raw in parts:
-                part = json.loads(raw)
-                part.setdefault("id", part_id)
-                messages.append({"info": json.loads(message), "parts": [part]})
-            opencode_writes({"info": {"id": sid, "directory": directory}, "messages": messages}, None, history)
-
-
 def inventory_opencode(cwd, args, history):
     databases = list(args.opencode_db)
     if not args.exports_only and not databases:
-        program = shutil.which("opencode")
-        if program:
-            path = (local_command(program, ["--pure", "db", "path"], cwd) or "").strip()
-            if path and Path(path).is_absolute() and Path(path).is_file():
-                databases.append(Path(path))
+        database = opencode_database(cwd)
+        if database:
+            databases.append(database)
     read_database = False
     for database in databases:
         try:

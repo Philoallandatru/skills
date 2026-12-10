@@ -8,8 +8,8 @@ import uuid
 from functools import lru_cache
 from itertools import groupby
 
-from evidence import AGENTS, compact, ledger, marks_for, project_marks
-from git_lines import additions, blob_at, branch, empty_tree, fingerprints, git, origins, revision, tip, value
+from evidence import AGENTS, compact, ledger, marks_after_rename, project_marks
+from git_lines import additions, blob_at, branch, empty_tree, fingerprints, git, origins, rename_sources, revision, tip, value
 
 
 NAMES = ("AI-Agent", "AI-Added-Lines", "Code-Added-Lines", "AI-Snapshot", "AI-Line-Map")
@@ -97,11 +97,12 @@ def parse_line_map(raw, *, legacy=False):
     return paths
 
 
-def previous_marks(repo, entries, sha, change):
-    if change.path not in entries:
+def previous_marks(repo, entries, sha, change, previous_path):
+    path = previous_path or change.path
+    if path not in entries:
         return {}
-    blob, by_agent = entries[change.path]
-    if blob_at(repo, sha, change.path) != blob:
+    blob, by_agent = entries[path]
+    if blob_at(repo, sha, path) != blob:
         return {}
     tokens = fingerprints(git(repo, "cat-file", "blob", blob))
     if tokens is None:
@@ -131,6 +132,7 @@ def stamp(repo, message_file):
         base = empty_tree(repo)
     tree = value(repo, "write-tree")  # Includes Git's alternate index for -a / --only.
     prior = (receipt(repo, head) or {}) if amend else {}
+    amended_moves = rename_sources(repo, head, tree) if amend else {}
     ref = branch(repo)
     files = {}
     agents = set()
@@ -138,9 +140,10 @@ def stamp(repo, message_file):
     with ledger(repo) as db:
         for change in additions(repo, base, tree):
             total += len(change.numbers)
-            owned = marks_for(db, (ref, head, change.path), change.tokens)
+            previous_path = amended_moves.get(change.path) if amend else change.previous_path
+            owned = marks_after_rename(db, (ref, head, change.path), change.tokens, previous_path)
             current = set().union(*owned.values())
-            for agent, numbers in previous_marks(repo, prior, head, change).items():
+            for agent, numbers in previous_marks(repo, prior, head, change, previous_path).items():
                 owned.setdefault(agent, set()).update(numbers - current)
             confirmed = {agent: numbers & change.numbers for agent, numbers in owned.items()}
             confirmed = {agent: numbers for agent, numbers in confirmed.items() if numbers}

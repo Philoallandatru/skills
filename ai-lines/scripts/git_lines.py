@@ -78,12 +78,13 @@ class Addition:
     blob: str
     tokens: list[str]
     numbers: set[int]  # One-based positions in the new blob.
+    previous_path: str | None = None
 
 
 HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def additions(repo, base, tree):
+def file_changes(repo, base, tree):
     raw = git(repo, "diff", "--raw", "--no-abbrev", "-z", "--find-renames",
               "--ignore-submodules=all", base, tree, "--")
     fields = iter(raw.split(b"\0"))
@@ -92,8 +93,20 @@ def additions(repo, base, tree):
             break
         old_mode, mode, old, new, status = header[1:].decode("ascii").split()
         path = os.fsdecode(next(fields))
+        previous_path = path if status.startswith("R") else None
         if status.startswith(("R", "C")):
             path = os.fsdecode(next(fields))
+        yield old_mode, mode, old, new, path, previous_path
+
+
+def rename_sources(repo, base, tree):
+    """Map a renamed destination to its source in the older snapshot."""
+    return {path: previous_path for old_mode, mode, _, _, path, previous_path in file_changes(repo, base, tree)
+            if previous_path and old_mode in ("100644", "100755") and mode in ("100644", "100755")}
+
+
+def additions(repo, base, tree):
+    for old_mode, mode, old, new, path, previous_path in file_changes(repo, base, tree):
         if mode not in ("100644", "100755") or new == old or not is_source(path):
             continue
         tokens = fingerprints(git(repo, "cat-file", "blob", new))
@@ -113,7 +126,7 @@ def additions(repo, base, tree):
             numbers = set(range(1, len(tokens) + 1))
         numbers = {n for n in numbers if tokens[n - 1]}
         if numbers:
-            yield Addition(path, old if old_mode in ("100644", "100755") else "", new, tokens, numbers)
+            yield Addition(path, old if old_mode in ("100644", "100755") else "", new, tokens, numbers, previous_path)
 
 
 @lru_cache(maxsize=512)

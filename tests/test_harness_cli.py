@@ -164,6 +164,9 @@ class ClientRoundTrip(unittest.TestCase):
         result = json.loads(self.cli("backfill", "--base", target, "--head", original, "--exports-only",
                                      "--opencode-export", exported, "--out", self.root / "evidence.json"))
         self.assertEqual(result["matched_commit_lines"], 1)
+        native = json.loads(self.cli("backfill", "--base", target, "--head", original, "--exports-only",
+                                     "--opencode-db", database, "--out", self.root / "db-evidence.json"))
+        self.assertEqual(native["matched_commit_lines"], 1)
         bare = self.root / "shared.git"
         self.git("init", "--bare", "-b", "main", bare)
         self.git("push", bare, f"{self.base}:refs/heads/main", f"{original}:refs/heads/topic")
@@ -204,6 +207,8 @@ class ClientRoundTrip(unittest.TestCase):
         self.verify_commit(path.name, "qwen", 2)
         transcripts = list(qwen_home.glob("projects/*/chats/**/*.jsonl"))
         self.assertTrue(transcripts)
+        native = json.loads(self.cli("backfill", "--base", self.base, "--exports-only", "--qwen-home", qwen_home))
+        self.assertEqual(native["matched_commit_lines"], 2)
         inventory = json.loads(self.cli("inventory", "--all", "--exports-only", "--qwen-transcript",
                                         transcripts[0], "--out-root", self.root / "reports"))
         self.assertEqual(inventory["reports"][0]["metrics"]["source_added_lines"], 2)

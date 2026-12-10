@@ -75,30 +75,32 @@ git ai-lines landed --before <实际合入前SHA> --after <实际合入后SHA> \
   --base <原PR目标SHA> --head <原PR源SHA> --body-file pr-body.md
 ```
 
-合入报告仅以目标分支这次实际新增为准。对 squash/rebase 后的行，脚本在给出原 PR 源快照时匹配仍保留的相对路径和行内容。无法唯一对应的行保留为来源未确认。使用同一正文文件时，`landed` 更新「实际入库」区块，PR 当前版本区块还可用于追溯过程。团队月报按合入事件去重，分别累加实际新增总行数与已确认 AI 行数后相除。
+合入报告仅以目标分支这次实际新增为准。提供原 PR 源快照时，脚本会沿 Git 识别出的重命名追踪路径，并核对 squash 或 rebase 后仍保留的内容。已改写或无法唯一对应的行保留为来源未确认。使用同一正文文件时，`landed` 更新「实际入库」区块，PR 当前版本区块还可用于追溯过程。团队月报按合入事件去重，分别累加实际新增总行数与已确认 AI 行数后相除。
 
 ## GitHub 团队报表
 
 在一个非浅克隆的工作副本，用已登录的 GitHub CLI 运行。日期按北京时间、含首尾两天。默认统计 `origin` 的 GitHub 默认分支，可用 `--remote` 和 `--branch` 指定。自动查找已合入 PR 并获取相关 Git 对象。
 
 ```sh
-ai-lines team-report --from 2026-12-01 --to 2026-12-10 --history-csv ./history --out ./team-report.csv
+ai-lines team-report --from 2026-12-01 --to 2026-12-10 --history-csv ./history --evidence-file evidence.json --out ./team-report.csv
 ```
 
-可重复传入 `--history-csv`，支持逐行 CSV 或递归包含 `local-evidence.csv` 的目录。逐行 CSV 至少需有 `integration_sha`、`file`、`line`、`tool`，来自同一仓库目标分支的历史报告。只有汇总数字的 `report.csv` 无法用于去重。命令按实际入库快照、文件和行号合并 Git 凭证和 CSV，每行计一次。报表包含汇总、每次入库和重叠行数。无法验证的 PR 单列，报表标为 `partial`，命令退出码为 2。该命令的范围是经 GitHub PR 合入的代码。
+`team-report` 和 `report` 自动读取当前仓库的 `backfill` 证据，也可重复传入 `--evidence-file` 读取成员导出的 JSON。`--history-csv` 支持逐行 CSV 或递归包含 `local-evidence.csv` 的目录。逐行 CSV 至少需有 `integration_sha`、`file`、`line`、`tool`，来自同一仓库目标分支的历史报告。只有汇总数字的 `report.csv` 无法用于去重。命令按实际入库快照、文件和行号合并 Git 回执、补审 JSON 和 CSV，每行计一次。报表包含汇总、每次入库和重叠行数。无法验证的 PR 单列，报表标为 `partial`，命令退出码为 2。该命令的范围是经 GitHub PR 合入的代码。
 
 ## 从旧会话补审
 
-在当时使用 Qwen Code/OpenCode 的工作副本运行，优先使用 PR 的历史目标 SHA 和原始源 SHA。自动发现会话需要两个工具的 CLI。若原工作副本已迁移，可直接传 Qwen 的原始 JSONL 会话及 OpenCode 的 JSON 导出。跨机器时用 `--session-root <会话里的原仓库绝对路径>` 映射路径。[Qwen 会话记录设置](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/) · [OpenCode 会话导出](https://opencode.ai/docs/cli/commands/)
+在当时使用 Qwen Code/OpenCode 的工作副本运行，优先使用 PR 的历史目标 SHA 和原始源 SHA。补审会读取本机 Qwen 会话目录、OpenCode 数据库或工具支持的会话导出。默认搜索提交前所有可读取的记录。需要缩小范围时，传 `--lookback-days <天数>`，从最早待补审提交向前回看。跨机器时用 `--session-root <会话里的原仓库绝对路径>` 映射路径。[Qwen 会话记录设置](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/) · [OpenCode 会话导出](https://opencode.ai/docs/cli/commands/)
 
 ```sh
 git ai-lines backfill --base <原PR目标SHA> --head <原PR源SHA>
 git ai-lines pr --base <原PR目标SHA> --head <原PR源SHA> --body-file pr-body.md
 ```
 
-只处理指定会话时，在 `backfill` 增加 `--exports-only --qwen-transcript <session.jsonl> --opencode-export <session.json>`。OpenCode 1.x 用 `opencode export <session-id>`，支持分组命令的新版本用 `opencode session export <session-id>`。用 UTF-8 保存原始 JSON。
+用 `--qwen-home`、`--qwen-transcript`、`--opencode-db` 或 `--opencode-export` 增加会话来源。加上 `--exports-only` 时只读取显式提供的来源。OpenCode 1.x 用 `opencode export <session-id>`，支持分组命令的新版本用 `opencode session export <session-id>`。用 UTF-8 保存原始 JSON。
 
-默认把补审证据写入本仓库 Git 公共目录。跨工作副本可增加 `backfill --out evidence.json`，再给 `show-commit`、`pr` 或 `landed` 传 `--evidence-file evidence.json`。该文件绑定原始 Git 快照，仅保存可匹配的工具、文件路径、blob 和行号范围，旧 commit 本身无需改写。若日志只有聊天文字、工具写入失败、日志缺失或截断、由 shell 写入，或改动无法与 Git 内容可靠对应，则相关行留在来源未确认。原始会话留在本机。
+`backfill` 会按工具记录重放同一文件的连续编辑，再把仍能对应的行标到实际提交。Git 或工具记录能证明重命名时，脚本也查找旧路径。如果审计员另行核实了旧名和新名，可以传 `--rename <旧相对路径> <新相对路径>`。报告会记录该映射，两份文件都存在时按独立文件处理。
+
+默认把补审证据写入本仓库 Git 公共目录。跨工作副本可增加 `backfill --out evidence.json`，再给报表命令传 `--evidence-file evidence.json`。证据绑定原始 Git 快照，保存工具、文件路径、blob、行号范围及显式提供的重命名，旧 commit 本身无需改写。`unmatched_commit_lines` 是这次补审没有确认的新增源码行，`unmatched_write_hunks` 是有候选写入但整块都没有匹配到提交的补丁数，`gaps` 记录会话读取或证据格式的问题。缺少有效写入记录、文本已被改写、重复位置无法消除歧义时，相关行保留为来源未确认。原始会话留在本机。
 
 ## 统计口径
 

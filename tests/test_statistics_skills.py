@@ -142,6 +142,26 @@ class StatisticsSkills(unittest.TestCase):
         self.assertEqual((repository["landings"], repository["eligible_added_lines"],
                           repository["verified_ai_added_lines"]), ("1", "5", "4"))
 
+    def test_bitbucket_landed_recovers_unchanged_lines_after_rename_and_edit(self):
+        head, _, qwen, open_export = self.mixed_commit()
+        self.py(TRACK, "--repo", self.repo, "install", "--manual", "--repo-id", "TEAM/repo", "--employee", "E001")
+        self.py(TRACK, "--repo", self.repo, "record", "--commit", head, "--exports-only",
+                "--qwen-transcript", qwen, "--opencode-export", open_export)
+        self.git("switch", "-c", "squash-base", self.base)
+        self.git("merge", "--squash", "topic")
+        self.git("mv", "qwen.py", "renamed.py")
+        (self.repo / "renamed.py").write_bytes(b"qwen_a = 1\nmanual = 9\n")
+        (self.repo / "open.py").write_bytes(b"open_a = 13\nopen_b = 4\n")
+        self.git("add", "renamed.py", "open.py")
+        self.git("commit", "-m", "Squash with edits both before and after a rename")
+        landed = self.git("rev-parse", "HEAD")
+        self.assertRegex(self.git("diff", "--name-status", "-M", head, landed), r"R\d+\tqwen\.py\trenamed\.py")
+        out, _ = self.py(TRACK, "--repo", self.repo, "landed", "--repo-id", "TEAM/repo",
+                         "--branch", "refs/heads/main", "--before", self.base, "--after", landed,
+                         "--source", head, "--at", AUTHOR_DATE)
+        self.assertEqual(json.loads(out), {"eligible_added_lines": 5, "verified_ai_added_lines": 2,
+                                           "unknown_source_added_lines": 3})
+
     def test_impact_cli_combines_real_csv_contracts_and_keeps_cash_separate(self):
         code = self.tmp / "merged.csv"
         code.write_text("level,repository,target_branch,from_date,to_date,status,eligible_added_lines,"

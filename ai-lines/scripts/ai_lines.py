@@ -233,17 +233,29 @@ def audit(repo, args):
     from session_audit import audit_dir, backfill
     from snapshots import pr_range
 
-    if args.lookback_days < 1:
+    if args.lookback_days is not None and args.lookback_days < 1:
         raise ValueError("--lookback-days 必须至少为 1。")
-    args.qwen_transcript = list(map(input_path, args.qwen_transcript))
-    args.opencode_export = list(map(input_path, args.opencode_export))
+    for name in ("qwen_transcript", "opencode_export", "qwen_home", "opencode_db"):
+        setattr(args, name, list(map(input_path, getattr(args, name))))
     args.session_root = [path if paths(path).is_absolute() else str(input_path(path).resolve())
                          for path in args.session_root]
+    renames = {}
+    for old, new in args.rename:
+        old, new = (item.replace("\\", "/") for item in (old, new))
+        for name in (old, new):
+            if any(part in ("", ".", "..") for part in name.split("/")) or paths(name).drive or "\0" in name:
+                raise ValueError("--rename 需要两个仓库相对文件路径。")
+        if old == new or old in renames.values() or new in renames:
+            raise ValueError("--rename 的旧路径和新路径必须一一对应。")
+        renames[new] = old
+    args.rename = renames
     base, head = pr_range(repo, args.base, args.head)
     records, summary = backfill(repo, base, head, args)
     if args.out:
         target = input_path(args.out)
         data = {"schema": "ai-line-audit/v1", "commits": records}
+        if renames:
+            data["declared_renames"] = renames
         atomic_write(target, json.dumps(data, ensure_ascii=True, indent=2).encode("utf-8") + b"\n")
     else:
         for sha, record in records.items():
@@ -310,9 +322,13 @@ def main(argv):
     history.add_argument("--head", default="HEAD")
     history.add_argument("--qwen-transcript", type=Path, action="append", default=[])
     history.add_argument("--opencode-export", type=Path, action="append", default=[])
+    history.add_argument("--qwen-home", type=Path, action="append", default=[], help="额外的 Qwen 会话目录")
+    history.add_argument("--opencode-db", type=Path, action="append", default=[], help="只读扫描 OpenCode 会话数据库")
     history.add_argument("--session-root", action="append", default=[])
-    history.add_argument("--exports-only", action="store_true")
-    history.add_argument("--lookback-days", type=int, default=30)
+    history.add_argument("--rename", action="append", nargs=2, metavar=("OLD_PATH", "NEW_PATH"), default=[],
+                         help="补充审计员已核实的重命名，可重复")
+    history.add_argument("--exports-only", action="store_true", help="只读显式指定的会话来源")
+    history.add_argument("--lookback-days", type=int, help="只读取最早待补审提交前指定天数内的写入，默认不限")
     history.add_argument("--out", type=Path, help="将补审行证据写到可复用的 JSON 文件")
     team = sub.add_parser("team-report", help="按日期汇总已合入的 GitHub PR 和历史逐行 CSV")
     team.add_argument("--from", dest="start", required=True, type=date.fromisoformat, help="起始日期，含当天")
@@ -321,6 +337,7 @@ def main(argv):
     team.add_argument("--remote", default="origin", help="GitHub 远端，默认 origin")
     team.add_argument("--history-csv", action="append", default=[], type=Path,
                       help="逐行 CSV 文件，或包含 local-evidence.csv 的目录，可重复")
+    team.add_argument("--evidence-file", type=Path, action="append", default=[], help="backfill 导出的逐行 JSON，可重复")
     team.add_argument("--out", type=Path, default=Path("ai-lines-team.csv"), help="输出的团队报表 CSV")
     inventory = sub.add_parser("inventory", help="扫描本机会话并按 Git 仓库归档文件和写入量")
     inventory_scope = inventory.add_mutually_exclusive_group()
@@ -342,6 +359,7 @@ def main(argv):
     outcome.add_argument("--remote", default="origin", help="提交所属远端，默认 origin")
     outcome.add_argument("--branch", help="PR 目标分支，默认远端默认分支")
     outcome.add_argument("--history-csv", action="append", default=[], type=Path)
+    outcome.add_argument("--evidence-file", type=Path, action="append", default=[], help="backfill 导出的逐行 JSON，可重复")
     outcome.add_argument("--out-root", type=Path, help="报表固定根目录")
     outcome.add_argument("--commits-only", action="store_true", help="仅统计远端可见提交")
     sub.add_parser("commit", help="提交已暂存改动，或用 --stage PATH 同时暂存指定文件")

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from git_lines import attribution_dir, blob_at, branch, fingerprints, git, line_hash, tip, value
+from git_lines import attribution_dir, blob_at, branch, fingerprints, git, line_hash, rename_sources, tip, value
 from source_scope import is_source
 
 AGENTS = {"qwen": "Qwen Code", "opencode": "OpenCode"}
@@ -130,6 +130,15 @@ def marks_for(db, key, tokens):
     return project_marks(json.loads(latest[0]), tokens, decode_marks(latest[1]))
 
 
+def marks_after_rename(db, key, tokens, previous_path):
+    owned = marks_for(db, key, tokens)
+    if previous_path:
+        current = set().union(*owned.values())
+        for agent, numbers in marks_for(db, (*key[:2], previous_path), tokens).items():
+            owned.setdefault(agent, set()).update(numbers - current)
+    return owned
+
+
 def save(db, key, event, tokens, marks):
     db.execute("""INSERT OR IGNORE INTO writes
                   (branch,tip,path,event,tokens,marks) VALUES (?,?,?,?,?,?)""",
@@ -214,14 +223,16 @@ def advance(repo):
         return
     with ledger(repo) as db:
         paths = db.execute("SELECT DISTINCT path FROM writes WHERE branch=? AND tip=?", (ref, old)).fetchall()
-        for (path,) in paths:
+        sources = rename_sources(repo, old, head) if paths and old else {}
+        destinations = {previous: current for current, previous in sources.items()}
+        for path in sorted({destinations.get(path, path) for (path,) in paths}):
             working = repo / path
             if not working.is_file() or working.is_symlink() or not working.resolve().is_relative_to(repo.resolve()):
                 continue
             current = fingerprints(working.read_bytes())
             if current is None:
                 continue
-            pending = marks_for(db, (ref, old, path), current)
+            pending = marks_after_rename(db, (ref, old, path), current, sources.get(path))
             blob = blob_at(repo, head, path)
             landed = fingerprints(git(repo, "cat-file", "blob", blob)) if blob else []
             # Even an ambiguous duplicate in the commit must not be credited again.
